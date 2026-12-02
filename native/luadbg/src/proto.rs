@@ -27,6 +27,8 @@ pub mod cmd {
     pub const START_HOOK_REQ: i32 = 15;
     pub const START_HOOK_RSP: i32 = 16;
     pub const LOG_NOTIFY: i32 = 17;
+    pub const SET_VALUE_REQ: i32 = 18;
+    pub const SET_VALUE_RSP: i32 = 19;
 }
 
 /// `DebugAction` ordinals.
@@ -72,6 +74,8 @@ pub struct BreakPointMsg {
     pub condition: Option<String>,
     #[serde(default)]
     pub logMessage: Option<String>,
+    #[serde(default)]
+    pub hitCondition: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +101,22 @@ pub struct EvalReq {
     pub cacheId: i32,
     #[serde(default)]
     pub depth: i32,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SetValueReq {
+    #[serde(default)]
+    pub seq: i32,
+    #[serde(default)]
+    pub stackLevel: i32,
+    #[serde(default)]
+    pub cacheId: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub nameType: i32,
+    #[serde(default)]
+    pub value: String,
 }
 
 // ---------------------------------------------------------------- debugger -> IDE
@@ -131,6 +151,7 @@ pub struct InitRsp {
     pub version: String,
     pub luaVersion: String,
     pub engine: String,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +162,15 @@ pub struct BreakNotify {
 
 #[derive(Debug, Serialize)]
 pub struct EvalRsp {
+    pub cmd: i32,
+    pub seq: i32,
+    pub success: bool,
+    pub error: Option<String>,
+    pub value: Option<VariableValue>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetValueRsp {
     pub cmd: i32,
     pub seq: i32,
     pub success: bool,

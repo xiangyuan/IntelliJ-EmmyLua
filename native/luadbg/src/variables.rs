@@ -6,10 +6,12 @@
 //! later with `EvalReq { cacheId }` (see `TableXValue.computeChildren`), independent of how the
 //! expression path would have to be spelled (non-string keys, metatables, varargs …).
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CStr};
 
 use crate::api::*;
 use crate::breakpoints::{display_path, normalize, BreakpointSet};
+use crate::csobj;
 use crate::proto::{Stack, VariableValue};
 
 const MAX_LEVELS: c_int = 200;
@@ -42,13 +44,15 @@ pub unsafe fn source_of(d: &lua_Debug) -> String {
 /// Values handed out with a `cacheId` during one pause. Cleared when execution resumes.
 pub struct ValueCache {
     next: i32,
+    /// Maps a `cacheId` to a nested C# handle owned by the Unity `CsInspectFn` callback.
+    cs_handles: HashMap<i32, i32>,
 }
 
 impl ValueCache {
     /// Starts a fresh cache (drops whatever a previous pause left behind).
     pub unsafe fn new(api: &LuaApi, l: *mut lua_State) -> Self {
         Self::clear(api, l);
-        Self { next: 1 }
+        Self { next: 1, cs_handles: HashMap::new() }
     }
 
     fn key() -> VoidPtr {
@@ -56,6 +60,7 @@ impl ValueCache {
     }
 
     pub unsafe fn clear(api: &LuaApi, l: *mut lua_State) {
+        csobj::release_all();
         if (api.lua_checkstack)(l, 2) == 0 {
             return;
         }
@@ -63,7 +68,7 @@ impl ValueCache {
         (api.lua_rawsetp)(l, LUA_REGISTRYINDEX, Self::key());
     }
 
-    /// Anchors the value at `idx` and returns its id.
+    /// Anchors the Lua value at `idx` and returns its id.
     pub unsafe fn store(&mut self, api: &LuaApi, l: *mut lua_State, idx: c_int) -> i32 {
         if (api.lua_checkstack)(l, 3) == 0 {
             return 0;
@@ -83,9 +88,25 @@ impl ValueCache {
         id
     }
 
-    /// Pushes the value with `id`; returns false (and pushes nothing) if it is unknown.
+    /// Registers a nested C# object handle owned by the C# inspector and returns a `cacheId`.
+    pub fn store_cs_handle(&mut self, cs_handle: i32) -> i32 {
+        if cs_handle <= 0 {
+            return 0;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.cs_handles.insert(id, cs_handle);
+        id
+    }
+
+    /// Returns the nested C# object handle if `id` refers to one.
+    pub fn cs_handle(&self, id: i32) -> Option<i32> {
+        self.cs_handles.get(&id).copied()
+    }
+
+    /// Pushes the Lua value with `id`; returns false (and pushes nothing) if it is unknown.
     pub unsafe fn push(&self, api: &LuaApi, l: *mut lua_State, id: i32) -> bool {
-        if id <= 0 || (api.lua_checkstack)(l, 3) == 0 {
+        if id <= 0 || self.cs_handles.contains_key(&id) || (api.lua_checkstack)(l, 3) == 0 {
             return false;
         }
         if (api.lua_rawgetp)(l, LUA_REGISTRYINDEX, Self::key()) != LUA_TTABLE {
@@ -110,6 +131,7 @@ impl ValueCache {
 /// `l` must be the live `lua_State` currently stopped in the hook on this thread.
 pub unsafe fn build_stacks(
     api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
     l: *mut lua_State,
     snap: &BreakpointSet,
     top_file: Option<&str>,
@@ -155,7 +177,10 @@ pub unsafe fn build_stacks(
         let (locals, upvalues) = if is_c {
             (Vec::new(), Vec::new())
         } else {
-            (collect_locals(api, l, &d, cache), collect_upvalues(api, l, &mut d, cache))
+            (
+                collect_locals(api, xlua_tocsobj, l, &d, cache),
+                collect_upvalues(api, xlua_tocsobj, l, &mut d, cache),
+            )
         };
 
         stacks.push(Stack {
@@ -171,7 +196,13 @@ pub unsafe fn build_stacks(
     stacks
 }
 
-unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug, cache: &mut ValueCache) -> Vec<VariableValue> {
+unsafe fn collect_locals(
+    api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
+    l: *mut lua_State,
+    d: &lua_Debug,
+    cache: &mut ValueCache,
+) -> Vec<VariableValue> {
     let top = (api.lua_gettop)(l);
     let mut out: Vec<VariableValue> = Vec::new();
     if (api.lua_checkstack)(l, 8) == 0 {
@@ -186,7 +217,7 @@ unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug, cache: 
         if !name.starts_with('(') {
             // an inner block's local shadows an outer one with the same name
             out.retain(|v| v.name != name);
-            out.push(describe(api, l, -1, name, LUA_TSTRING, 0, cache));
+            out.push(describe(api, xlua_tocsobj, l, -1, name, LUA_TSTRING, 0, cache));
         }
         api.pop(l, 1);
     }
@@ -194,7 +225,13 @@ unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug, cache: 
     out
 }
 
-unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug, cache: &mut ValueCache) -> Vec<VariableValue> {
+unsafe fn collect_upvalues(
+    api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
+    l: *mut lua_State,
+    d: &mut lua_Debug,
+    cache: &mut ValueCache,
+) -> Vec<VariableValue> {
     let top = (api.lua_gettop)(l);
     let mut out = Vec::new();
     if (api.lua_checkstack)(l, 8) != 0 && (api.lua_getinfo)(l, c"f".as_ptr(), d) != 0 {
@@ -206,7 +243,7 @@ unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug, c
             }
             let name = cstr(p);
             if !name.is_empty() && name != "_ENV" {
-                out.push(describe(api, l, -1, name, LUA_TSTRING, 0, cache));
+                out.push(describe(api, xlua_tocsobj, l, -1, name, LUA_TSTRING, 0, cache));
             }
             api.pop(l, 1);
         }
@@ -215,12 +252,61 @@ unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug, c
     out
 }
 
+/// Converts reflected C# members into `VariableValue` nodes, registering nested C# handles.
+fn convert_cs_children(members: Vec<csobj::CsMember>, cache: &mut ValueCache) -> Vec<VariableValue> {
+    members
+        .into_iter()
+        .map(|m| {
+            let cache_id = if m.csHandle > 0 { cache.store_cs_handle(m.csHandle) } else { 0 };
+            let name_type = if m.nameType == 0 { LUA_TSTRING } else { m.nameType };
+            let value_type = if cache_id > 0 { LUA_TUSERDATA } else { m.valueType };
+            let value_type_name = if cache_id > 0 && m.valueTypeName.is_empty() {
+                "C#".to_owned()
+            } else {
+                m.valueTypeName
+            };
+            VariableValue {
+                name: m.name,
+                nameType: name_type,
+                value: m.value,
+                valueType: value_type,
+                valueTypeName: value_type_name,
+                cacheId: cache_id,
+                children: None,
+            }
+        })
+        .collect()
+}
+
+/// Expands a nested C# object handle stored in `cache` (used by `EvalReq { cacheId }`).
+pub fn describe_cs_handle(handle: i32, name: String, cache: &mut ValueCache) -> Option<VariableValue> {
+    let res = csobj::query(csobj::MODE_EXPAND_HANDLE, handle)?;
+    let children = convert_cs_children(res.children, cache);
+    let summary = if !res.summary.is_empty() {
+        res.summary
+    } else if !res.typeName.is_empty() {
+        res.typeName
+    } else {
+        "C# object".to_owned()
+    };
+    Some(VariableValue {
+        name,
+        nameType: LUA_TSTRING,
+        value: summary,
+        valueType: LUA_TUSERDATA,
+        valueTypeName: "C#".to_owned(),
+        cacheId: 0,
+        children: Some(children),
+    })
+}
+
 /// Renders the value at `idx` (children down to `depth` levels) without invoking metamethods.
 ///
 /// # Safety
 /// `idx` must be a valid stack index of `l`.
 pub unsafe fn describe(
     api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
     l: *mut lua_State,
     idx: c_int,
     name: String,
@@ -245,24 +331,47 @@ pub unsafe fn describe(
         LUA_TTABLE => {
             cache_id = cache.store(api, l, idx);
             if depth > 0 {
-                children = Some(table_children(api, l, idx, depth - 1, cache));
+                children = Some(table_children(api, xlua_tocsobj, l, idx, depth - 1, cache));
             }
             format!("table: {:p}", (api.lua_topointer)(l, idx))
         }
         LUA_TUSERDATA => {
             cache_id = cache.store(api, l, idx);
-            if depth > 0 {
-                let mut c = Vec::new();
-                push_metatable_child(api, l, idx, depth - 1, cache, &mut c);
-                children = Some(c);
-            }
-            match metatable_name(api, l, idx) {
-                // xLua registers one metatable per C# type via luaL_newmetatable(type.FullName)
-                Some(cs) => {
-                    type_name = "C#".to_owned();
-                    format!("{cs}: {:p}", (api.lua_topointer)(l, idx))
+            let obj_id = xlua_tocsobj.map_or(-1, |f| f(l, idx));
+            let cs_res = if obj_id >= 0 && csobj::has_inspector() {
+                let mode = if depth > 0 { csobj::MODE_EXPAND_XLUA } else { csobj::MODE_SUMMARIZE_XLUA };
+                csobj::query(mode, obj_id)
+            } else {
+                None
+            };
+            if let Some(res) = cs_res {
+                type_name = "C#".to_owned();
+                if depth > 0 {
+                    let mut c = convert_cs_children(res.children, cache);
+                    push_metatable_child(api, xlua_tocsobj, l, idx, depth - 1, cache, &mut c);
+                    children = Some(c);
                 }
-                None => format!("userdata: {:p}", (api.lua_topointer)(l, idx)),
+                if !res.summary.is_empty() {
+                    res.summary
+                } else if !res.typeName.is_empty() {
+                    format!("{}: {:p}", res.typeName, (api.lua_topointer)(l, idx))
+                } else {
+                    format!("C#: {:p}", (api.lua_topointer)(l, idx))
+                }
+            } else {
+                if depth > 0 {
+                    let mut c = Vec::new();
+                    push_metatable_child(api, xlua_tocsobj, l, idx, depth - 1, cache, &mut c);
+                    children = Some(c);
+                }
+                match metatable_name(api, l, idx) {
+                    // xLua registers one metatable per C# type via luaL_newmetatable(type.FullName)
+                    Some(cs) => {
+                        type_name = "C#".to_owned();
+                        format!("{cs}: {:p}", (api.lua_topointer)(l, idx))
+                    }
+                    None => format!("userdata: {:p}", (api.lua_topointer)(l, idx)),
+                }
             }
         }
         _ => format!("{}: {:p}", type_name, (api.lua_topointer)(l, idx)),
@@ -290,7 +399,14 @@ fn placeholder(name: String, value: &str) -> VariableValue {
     }
 }
 
-unsafe fn table_children(api: &LuaApi, l: *mut lua_State, t: c_int, depth: i32, cache: &mut ValueCache) -> Vec<VariableValue> {
+unsafe fn table_children(
+    api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
+    l: *mut lua_State,
+    t: c_int,
+    depth: i32,
+    cache: &mut ValueCache,
+) -> Vec<VariableValue> {
     let mut out = Vec::new();
     let mut skipped = 0usize;
     (api.lua_pushnil)(l);
@@ -298,7 +414,7 @@ unsafe fn table_children(api: &LuaApi, l: *mut lua_State, t: c_int, depth: i32, 
         // stack: key (-2), value (-1)
         if out.len() < MAX_CHILDREN {
             let (kname, ktype) = key_name(api, l, -2);
-            out.push(describe(api, l, -1, kname, ktype, depth, cache));
+            out.push(describe(api, xlua_tocsobj, l, -1, kname, ktype, depth, cache));
         } else {
             skipped += 1;
         }
@@ -307,12 +423,13 @@ unsafe fn table_children(api: &LuaApi, l: *mut lua_State, t: c_int, depth: i32, 
     if skipped > 0 {
         out.push(placeholder("(more)".into(), &format!("{skipped} more entries not shown")));
     }
-    push_metatable_child(api, l, t, depth, cache, &mut out);
+    push_metatable_child(api, xlua_tocsobj, l, t, depth, cache, &mut out);
     out
 }
 
 unsafe fn push_metatable_child(
     api: &LuaApi,
+    xlua_tocsobj: Option<XluaToCsObjSafeFn>,
     l: *mut lua_State,
     idx: c_int,
     depth: i32,
@@ -320,7 +437,7 @@ unsafe fn push_metatable_child(
     out: &mut Vec<VariableValue>,
 ) {
     if (api.lua_getmetatable)(l, idx) != 0 {
-        out.push(describe(api, l, -1, "(metatable)".into(), LUA_TSTRING, depth, cache));
+        out.push(describe(api, xlua_tocsobj, l, -1, "(metatable)".into(), LUA_TSTRING, depth, cache));
         api.pop(l, 1);
     }
 }

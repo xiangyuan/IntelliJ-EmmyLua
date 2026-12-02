@@ -49,6 +49,9 @@ enum class MessageCMD {
     StartHookRsp,
 
     LogNotify,
+
+    SetValueReq,
+    SetValueRsp,
 }
 
 interface IMessage {
@@ -77,7 +80,8 @@ class InitMessage(val emmyHelper: String, val ext: Array<String>) : Message(Mess
 class InitRsp(
         val version: String? = null,
         val luaVersion: String? = null,
-        val engine: String? = null
+        val engine: String? = null,
+        val capabilities: List<String>? = null
 )
 
 enum class DebugAction {
@@ -151,7 +155,26 @@ class EvalReq(val expr: String, val stackLevel: Int, val cacheId: Int, val depth
 
 class EvalRsp(val seq: Int, val success: Boolean, val error: String?, val value: VariableValue?)
 
-class BreakPoint(val file: String, val line: Int, val condition: String? = null, val logMessage: String? = null, hitCondition: String? = null, runToHere: Boolean = false)
+class SetValueReq(
+        val stackLevel: Int,
+        val cacheId: Int,
+        val name: String,
+        val nameType: Int,
+        val value: String
+) : Message(MessageCMD.SetValueReq) {
+    val seq = makeSeq()
+}
+
+class SetValueRsp(val seq: Int, val success: Boolean, val error: String?, val value: VariableValue?)
+
+class BreakPoint(
+        val file: String,
+        val line: Int,
+        val condition: String? = null,
+        val logMessage: String? = null,
+        val hitCondition: String? = null,
+        runToHere: Boolean = false
+)
 
 class AddBreakPointReq(val breakPoints: List<BreakPoint>) : Message(MessageCMD.AddBreakPointReq)
 

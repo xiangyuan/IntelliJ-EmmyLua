@@ -35,9 +35,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(session), ITransportHandler {
     private val editorsProvider = LuaDebuggerEditorsProvider()
     private val evalHandlers = CopyOnWriteArrayList<IEvalResultHandler>()
+    private val setValueCallbacks = ConcurrentHashMap<Int, (SetValueRsp) -> Unit>()
     private val breakpoints = ConcurrentHashMap<Pair<String, Int>, BreakPoint>()
     @Volatile
     private var connected = false
+    @Volatile
+    var supportsSetValue = false
+        private set
     protected var transporter: Transporter? = null
 
     protected open val keepListeningOnDisconnect: Boolean
@@ -55,10 +59,14 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
     private fun createBreakPoint(sourcePosition: XSourcePosition, breakpoint: XLineBreakpoint<*>): BreakPoint? {
         val shortPath = sourcePosition.file.canonicalPath ?: return null
         val line = breakpoint.line + 1
+        val hitCondition = (breakpoint.properties as? LuaLineBreakpointProperties)
+            ?.hitCondition
+            ?.trim()
+            ?.ifEmpty { null }
         return if (breakpoint.isLogMessage) {
-            BreakPoint(shortPath, line, null, breakpoint.logExpressionObject?.expression)
+            BreakPoint(shortPath, line, null, breakpoint.logExpressionObject?.expression, hitCondition)
         } else {
-            BreakPoint(shortPath, line, breakpoint.conditionExpression?.expression)
+            BreakPoint(shortPath, line, breakpoint.conditionExpression?.expression, null, hitCondition)
         }
     }
 
@@ -67,7 +75,16 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
             a.file == b.file &&
             a.line == b.line &&
             a.condition == b.condition &&
-            a.logMessage == b.logMessage
+            a.logMessage == b.logMessage &&
+            a.hitCondition == b.hitCondition
+    }
+
+    private fun failPendingSetValues(reason: String) {
+        val entries = setValueCallbacks.entries.toList()
+        setValueCallbacks.clear()
+        for ((seq, cb) in entries) {
+            cb(SetValueRsp(seq, false, reason, null))
+        }
     }
 
     private fun sendInitReq() {
@@ -111,7 +128,9 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
 
     override fun onDisconnect() {
         connected = false
+        supportsSetValue = false
         evalHandlers.clear()
+        failPendingSetValues("Debugger disconnected")
         if (keepListeningOnDisconnect) {
             ApplicationManager.getApplication().invokeLater {
                 if (session.isSuspended) {
@@ -128,6 +147,7 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
         when (cmd) {
             MessageCMD.InitRsp -> {
                 val rsp = Gson().fromJson(json, InitRsp::class.java)
+                supportsSetValue = rsp.capabilities?.contains("setValue") == true
                 val engine = rsp.engine ?: "lua"
                 val version = rsp.version?.takeIf { it.isNotEmpty() }?.let { " $it" } ?: ""
                 val luaVersion = rsp.luaVersion?.takeIf { it.isNotEmpty() }?.let { ", $it" } ?: ""
@@ -142,6 +162,11 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
             MessageCMD.EvalRsp -> {
                 val rsp = Gson().fromJson(json, EvalRsp::class.java)
                 onEvalRsp(rsp)
+            }
+
+            MessageCMD.SetValueRsp -> {
+                val rsp = Gson().fromJson(json, SetValueRsp::class.java)
+                setValueCallbacks.remove(rsp.seq)?.invoke(rsp)
             }
 
             MessageCMD.LogNotify -> {
@@ -183,6 +208,7 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
 
     private fun onBreak(data: BreakNotify) {
         evalHandlers.clear()
+        failPendingSetValues("Execution state changed")
         val frames = data.stacks.map { EmmyDebugStackFrame(it, this) }
         val top = frames.firstOrNull { it.sourcePosition != null }
             ?: frames.firstOrNull { it.data.line > 0 }
@@ -221,6 +247,8 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
     override fun stop() {
         val wasConnected = connected
         connected = false
+        supportsSetValue = false
+        failPendingSetValues("Debug session stopped")
         if (wasConnected) {
             send(DebugActionMessage(DebugAction.Stop))
         }
@@ -251,6 +279,15 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
 
     fun removeMessageHandler(handler: IEvalResultHandler) {
         evalHandlers.remove(handler)
+    }
+
+    fun setValue(req: SetValueReq, callback: (SetValueRsp) -> Unit) {
+        if (!connected) {
+            callback(SetValueRsp(req.seq, false, "Debugger is not connected", null))
+            return
+        }
+        setValueCallbacks[req.seq] = callback
+        send(req)
     }
 
     fun send(msg: IMessage) {

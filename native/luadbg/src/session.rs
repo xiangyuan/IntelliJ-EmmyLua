@@ -20,7 +20,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use crate::api::{lua_State, LuaApi, LUA_MASKCALL, LUA_MASKRET};
+use crate::api::loader::Loaded;
+use crate::api::{lua_State, LuaApi, XluaToCsObjSafeFn, LUA_MASKCALL, LUA_MASKRET};
 use crate::breakpoints::BreakpointSet;
 use crate::proto::{self, cmd, DebugAction};
 use crate::stepping::Step;
@@ -29,12 +30,14 @@ use crate::{coroutine, hook, logging};
 pub enum PauseCmd {
     Action(DebugAction),
     Eval(proto::EvalReq),
+    SetValue(proto::SetValueReq),
     /// IDE went away: resume immediately.
     Detach,
 }
 
 pub struct Session {
     pub api: LuaApi,
+    pub xlua_tocsobj_safe: Option<XluaToCsObjSafeFn>,
     pub origin: String,
     addr: Mutex<(String, u16)>,
 
@@ -81,7 +84,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Returns the session, creating it (API lookup + network thread) on first use.
 pub fn init(
-    loader: impl FnOnce() -> Result<(LuaApi, String), String>,
+    loader: impl FnOnce() -> Result<Loaded, String>,
     host: &str,
     port: u16,
 ) -> Result<&'static Session, String> {
@@ -93,11 +96,12 @@ pub fn init(
     if let Some(s) = SESSION.get() {
         return Ok(s);
     }
-    let (api, origin) = loader()?;
+    let loaded = loader()?;
     let (tx, rx) = channel();
     let session = Session {
-        api,
-        origin,
+        api: loaded.api,
+        xlua_tocsobj_safe: loaded.xlua_tocsobj_safe,
+        origin: loaded.origin,
         addr: Mutex::new((host.to_owned(), port)),
         main_l: AtomicPtr::new(ptr::null_mut()),
         active: AtomicBool::new(false),
@@ -303,6 +307,11 @@ impl Session {
                         version: crate::VERSION.to_owned(),
                         luaVersion: "5.4".to_owned(),
                         engine: self.origin.clone(),
+                        capabilities: vec![
+                            "setValue".to_owned(),
+                            "hitCondition".to_owned(),
+                            "csInspector".to_owned(),
+                        ],
                     },
                 );
                 logging::info(&format!(
@@ -353,6 +362,23 @@ impl Session {
                         cmd::EVAL_RSP,
                         &proto::EvalRsp {
                             cmd: cmd::EVAL_RSP,
+                            seq: req.seq,
+                            success: false,
+                            error: Some("not paused".into()),
+                            value: None,
+                        },
+                    );
+                }
+            }
+            cmd::SET_VALUE_REQ => {
+                let Ok(req) = serde_json::from_str::<proto::SetValueReq>(json) else { return };
+                if self.paused.load(Acquire) {
+                    self.send_cmd(PauseCmd::SetValue(req));
+                } else {
+                    self.send_frame(
+                        cmd::SET_VALUE_RSP,
+                        &proto::SetValueRsp {
+                            cmd: cmd::SET_VALUE_RSP,
                             seq: req.seq,
                             success: false,
                             error: Some("not paused".into()),

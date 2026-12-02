@@ -85,15 +85,15 @@ abstract class LuaDebugProcess protected constructor(session: XDebugSession) : X
     }
 
     override fun getBreakpointHandlers(): Array<XBreakpointHandler<*>> {
-        return arrayOf(object : XBreakpointHandler<XLineBreakpoint<XBreakpointProperties<*>>>(LuaLineBreakpointType::class.java) {
-            override fun registerBreakpoint(breakpoint: XLineBreakpoint<XBreakpointProperties<*>>) {
+        return arrayOf(object : XBreakpointHandler<XLineBreakpoint<LuaLineBreakpointProperties>>(LuaLineBreakpointType::class.java) {
+            override fun registerBreakpoint(breakpoint: XLineBreakpoint<LuaLineBreakpointProperties>) {
                 val sourcePosition = breakpoint.sourcePosition
                 if (sourcePosition != null) {
                     registerBreakpoint(sourcePosition, breakpoint)
                 }
             }
 
-            override fun unregisterBreakpoint(breakpoint: XLineBreakpoint<XBreakpointProperties<*>>, temporary: Boolean) {
+            override fun unregisterBreakpoint(breakpoint: XLineBreakpoint<LuaLineBreakpointProperties>, temporary: Boolean) {
                 val sourcePosition = breakpoint.sourcePosition
                 if (sourcePosition != null) {
                     unregisterBreakpoint(sourcePosition, breakpoint)

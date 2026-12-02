@@ -7,14 +7,16 @@
 //! Run with: `cargo test --features test-lua`
 #![cfg(feature = "test-lua")]
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use luadbg::api::{lua_Debug, lua_State, LUA_MASKCALL, LUA_MASKLINE, LUA_MASKRET};
+use luadbg::csobj;
 use luadbg::testing;
 use serde_json::{json, Value};
 
@@ -46,7 +48,40 @@ extern "C" {
     );
     fn lua_setglobal(l: *mut lua_State, name: *const c_char);
     fn lua_pushinteger(l: *mut lua_State, n: i64);
+    fn lua_newuserdatauv(l: *mut lua_State, size: usize, nuvalue: c_int) -> *mut c_void;
+    fn lua_touserdata(l: *mut lua_State, idx: c_int) -> *mut c_void;
     fn luadbg_test_layout(out: *mut c_int) -> c_int;
+}
+
+static CS_RELEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn mock_xlua_tocsobj_safe(l: *mut lua_State, idx: c_int) -> c_int {
+    let p = lua_touserdata(l, idx) as *const i32;
+    if p.is_null() { -1 } else { *p }
+}
+
+unsafe extern "C" fn mock_cs_inspector(mode: c_int, id: c_int, out_buf: *mut u8, out_cap: c_int) -> c_int {
+    if mode == csobj::MODE_RELEASE {
+        CS_RELEASE_COUNT.fetch_add(1, Ordering::AcqRel);
+        return 0;
+    }
+    let payload: &str = match (mode, id) {
+        (csobj::MODE_SUMMARIZE_XLUA, 42) => {
+            r#"{"typeName":"UnityEngine.GameObject","summary":"Player (GameObject)"}"#
+        }
+        (csobj::MODE_EXPAND_XLUA, 42) => {
+            r#"{"typeName":"UnityEngine.GameObject","summary":"Player (GameObject)","children":[{"name":"name","nameType":4,"value":"Player","valueType":4,"valueTypeName":"System.String","csHandle":0},{"name":"transform","nameType":4,"value":"Player (Transform)","valueType":7,"valueTypeName":"C#","csHandle":777}]}"#
+        }
+        (csobj::MODE_EXPAND_HANDLE, 777) => {
+            r#"{"typeName":"UnityEngine.Transform","summary":"Player (Transform)","children":[{"name":"x","nameType":4,"value":"12.5","valueType":3,"valueTypeName":"System.Single","csHandle":0}]}"#
+        }
+        _ => return -1,
+    };
+    let bytes = payload.as_bytes();
+    if !out_buf.is_null() && out_cap as usize >= bytes.len() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+    }
+    bytes.len() as c_int
 }
 
 const SCRIPT: &str = "local M = {}
@@ -229,6 +264,31 @@ impl Ide {
         rsp
     }
 
+    fn set_value(
+        &mut self,
+        seq: i32,
+        stack_level: i32,
+        cache_id: i32,
+        name: &str,
+        name_type: i32,
+        value: &str,
+    ) -> Value {
+        self.send(
+            18,
+            json!({
+                "seq": seq,
+                "stackLevel": stack_level,
+                "cacheId": cache_id,
+                "name": name,
+                "nameType": name_type,
+                "value": value
+            }),
+        );
+        let rsp = self.expect(19);
+        assert_eq!(rsp["seq"], seq);
+        rsp
+    }
+
     fn action(&mut self, a: i32) {
         self.send(9, json!({ "action": a }));
     }
@@ -276,10 +336,14 @@ fn end_to_end_p0_p1_p2() {
         luaL_openlibs(l);
         lua_pushcclosure(l, Some(lua_get_mask), 0);
         lua_setglobal(l, c"__get_mask".as_ptr());
+        let ud = lua_newuserdatauv(l, std::mem::size_of::<i32>(), 0) as *mut i32;
+        *ud = 42;
+        lua_setglobal(l, c"CS_OBJ".as_ptr());
+        luadbg::luadbg_set_cs_inspector(Some(mock_cs_inspector));
     }
 
     // Create two coroutines BEFORE connecting to the IDE (tests P2 pre-existing coroutine propagation).
-    testing::start_linked(l, "127.0.0.1", port).unwrap();
+    testing::start_linked_with_csobj(l, "127.0.0.1", port, Some(mock_xlua_tocsobj_safe)).unwrap();
     run_code(
         l,
         "PRE_CO = coroutine.create(function(x)
@@ -513,6 +577,81 @@ return 0
         ide.action(CONTINUE);
         wait_done("p2_coro_yield_bp_and_out");
 
+        // ============================================================ P4: hitCondition
+        ide.add_bp(json!({"file": COND_FILE, "line": 3, "hitCondition": "== 3"}));
+        sync("p4_hit_eq");
+        let bn = ide.expect(13);
+        assert_eq!(local_val(top(&bn), "i"), Some("3"), "hitCondition == 3");
+        ide.remove_bp(COND_FILE, 3);
+        ide.action(CONTINUE);
+        wait_done("p4_hit_eq");
+
+        ide.add_bp(json!({"file": COND_FILE, "line": 3, "hitCondition": "% 2"}));
+        sync("p4_hit_mod");
+        let bn = ide.expect(13);
+        assert_eq!(local_val(top(&bn), "i"), Some("2"), "hitCondition % 2 (1st)");
+        ide.action(CONTINUE);
+        let bn = ide.expect(13);
+        assert_eq!(local_val(top(&bn), "i"), Some("4"), "hitCondition % 2 (2nd)");
+        ide.remove_bp(COND_FILE, 3);
+        ide.action(CONTINUE);
+        wait_done("p4_hit_mod");
+
+        // ============================================================ P4: setValue + statement write-back
+        ide.add_bp(json!({"file": EVAL_FILE, "line": 11}));
+        sync("p4_set_value");
+        let bn = ide.expect(13);
+        let f0 = top(&bn);
+        let tbl_cid = local(f0, "tbl").unwrap()["cacheId"].as_i64().unwrap() as i32;
+        // Modify local `a`: 1 -> 10
+        let r1 = ide.set_value(201, 0, 0, "a", 4, "10");
+        assert_eq!(r1["success"], true, "set local a: {r1}");
+        assert_eq!(r1["value"]["value"], "10");
+        // Modify upvalue `up_val`: 40 -> 100
+        let r2 = ide.set_value(202, 0, 0, "up_val", 4, "100");
+        assert_eq!(r2["success"], true, "set upvalue up_val: {r2}");
+        assert_eq!(r2["value"]["value"], "100");
+        // Modify table field `tbl.x`: 10 -> 50 via cacheId
+        let r3 = ide.set_value(203, 0, tbl_cid, "x", 4, "50");
+        assert_eq!(r3["success"], true, "set tbl.x: {r3}");
+        assert_eq!(r3["value"]["value"], "50");
+        // Modify numeric table key `tbl[1]`: "one" -> "uno"
+        let r4 = ide.set_value(204, 0, tbl_cid, "1", 3, "'uno'");
+        assert_eq!(r4["success"], true, "set tbl[1]: {r4}");
+        assert_eq!(r4["value"]["value"], "uno");
+        // Modify local `b` via statement eval write-back: 2 -> 20
+        let r5 = ide.eval(205, "b = 20", 0, 0, 1);
+        assert_eq!(r5["success"], true, "statement write-back b=20: {r5}");
+        let r6 = ide.eval(206, "tbl[1]", 0, 0, 1);
+        assert_eq!(r6["value"]["value"], "uno");
+        ide.remove_bp(EVAL_FILE, 11);
+        ide.action(CONTINUE);
+        wait_done("p4_set_value");
+
+        // ============================================================ P4: C# userdata reflection inspector
+        const CS_FILE: &str = "/Users/dev/Product/Lua/Game/CsObjTest.lua";
+        ide.add_bp(json!({"file": CS_FILE, "line": 2}));
+        sync("p4_cs_inspector");
+        let bn = ide.expect(13);
+        let go_var = local(top(&bn), "go").expect("local go");
+        assert_eq!(go_var["valueTypeName"], "C#");
+        assert_eq!(go_var["value"], "Player (GameObject)");
+        let go_cid = go_var["cacheId"].as_i64().unwrap() as i32;
+        assert!(go_cid > 0);
+        let r_go = ide.eval(301, "go", 0, go_cid, 2);
+        assert_eq!(r_go["success"], true, "expand C# root: {r_go}");
+        assert_eq!(child(&r_go["value"], "name").unwrap()["value"], "Player");
+        let tf_node = child(&r_go["value"], "transform").expect("transform child");
+        assert_eq!(tf_node["valueTypeName"], "C#");
+        let tf_cid = tf_node["cacheId"].as_i64().unwrap() as i32;
+        assert!(tf_cid > 0, "nested C# object must get a cacheId: {tf_node}");
+        let r_tf = ide.eval(302, "go.transform", 0, tf_cid, 2);
+        assert_eq!(r_tf["success"], true, "expand nested C# handle: {r_tf}");
+        assert_eq!(child(&r_tf["value"], "x").unwrap()["value"], "12.5");
+        ide.remove_bp(CS_FILE, 2);
+        ide.action(CONTINUE);
+        wait_done("p4_cs_inspector");
+
         // ============================================================ Play-mode state switch
         ide.add_bp(json!({"file": BP_FILE, "line": 4}));
         sync("play_switch");
@@ -655,6 +794,36 @@ return v + a
     wait_ready(l);
     assert_eq!(run_code(l, P2_CORO_SCRIPT, "@Game.Coro"), 22);
     done_tx.send("p2_coro_yield_bp_and_out").unwrap();
+
+    assert_eq!(go_rx.recv().unwrap(), "p4_hit_eq");
+    wait_until("p4 hit eq bp", || testing::breakpoint_count() == 1);
+    wait_ready(l);
+    assert_eq!(run_code(l, P1_COND_LOG_SCRIPT, "@Game.CondLog"), 15);
+    done_tx.send("p4_hit_eq").unwrap();
+
+    assert_eq!(go_rx.recv().unwrap(), "p4_hit_mod");
+    wait_until("p4 hit mod bp", || testing::breakpoint_count() == 1);
+    wait_ready(l);
+    assert_eq!(run_code(l, P1_COND_LOG_SCRIPT, "@Game.CondLog"), 15);
+    done_tx.send("p4_hit_mod").unwrap();
+
+    assert_eq!(go_rx.recv().unwrap(), "p4_set_value");
+    wait_until("p4 set_value bp", || testing::breakpoint_count() == 1);
+    wait_ready(l);
+    // a(1->10) + b(2->20) + up_val(40->100) + tbl.x(10->50) == 180
+    assert_eq!(run_code(l, P1_EVAL_SCRIPT, "@Game.EvalTest"), 180);
+    done_tx.send("p4_set_value").unwrap();
+
+    assert_eq!(go_rx.recv().unwrap(), "p4_cs_inspector");
+    wait_until("p4 cs bp", || testing::breakpoint_count() == 1);
+    wait_ready(l);
+    let releases_before = CS_RELEASE_COUNT.load(Ordering::Acquire);
+    assert_eq!(run_code(l, "local go = CS_OBJ\nreturn 7\n", "@Game.CsObjTest"), 7);
+    assert!(
+        CS_RELEASE_COUNT.load(Ordering::Acquire) > releases_before,
+        "leaving pause must release C# inspector handles"
+    );
+    done_tx.send("p4_cs_inspector").unwrap();
 
     assert_eq!(go_rx.recv().unwrap(), "play_switch");
     wait_until("play switch bp", || testing::breakpoint_count() == 1);

@@ -14,6 +14,7 @@
 pub mod api;
 pub mod breakpoints;
 mod coroutine;
+pub mod csobj;
 mod eval;
 mod hook;
 mod logging;
@@ -26,7 +27,8 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering::*;
 
-use api::{lua_State, LuaApi};
+use api::loader::Loaded;
+use api::lua_State;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,7 +44,7 @@ fn start_impl(
     l: *mut lua_State,
     host: &str,
     port: u16,
-    loader: impl FnOnce() -> Result<(LuaApi, String), String>,
+    loader: impl FnOnce() -> Result<Loaded, String>,
 ) -> Result<(), String> {
     if l.is_null() {
         return Err("lua_State is null".into());
@@ -80,7 +82,7 @@ pub unsafe extern "C" fn luadbg_start(
         let host = opt_str(host).filter(|h| !h.is_empty()).unwrap_or("127.0.0.1").to_owned();
         let port = if (1..=65535).contains(&port) { port as u16 } else { 9966 };
         let hint = opt_str(xlua_path_hint).map(str::to_owned);
-        let loader = move || api::loader::load(hint.as_deref()).map(|x| (x.api, x.origin));
+        let loader = move || api::loader::load(hint.as_deref());
         match start_impl(l as *mut lua_State, &host, port, loader) {
             Ok(()) => 0,
             Err(e) => {
@@ -129,6 +131,17 @@ pub unsafe extern "C" fn luadbg_break_here(l: *mut c_void) {
     })
 }
 
+/// Registers (or clears, if null) the Unity C# userdata reflection inspector callback.
+///
+/// # Safety
+/// If `cb` is `Some`, the function pointer must remain valid until cleared via `None`.
+#[no_mangle]
+pub unsafe extern "C" fn luadbg_set_cs_inspector(cb: Option<csobj::CsInspectFn>) {
+    guard((), || {
+        csobj::set_inspector(cb);
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn luadbg_last_error() -> *const c_char {
     logging::last_error_ptr()
@@ -145,7 +158,22 @@ pub mod testing {
     use super::*;
 
     pub fn start_linked(l: *mut lua_State, host: &str, port: u16) -> Result<(), String> {
-        start_impl(l, host, port, || Ok((api::linked::api(), "statically linked (test)".into())))
+        start_linked_with_csobj(l, host, port, None)
+    }
+
+    pub fn start_linked_with_csobj(
+        l: *mut lua_State,
+        host: &str,
+        port: u16,
+        xlua_tocsobj_safe: Option<api::XluaToCsObjSafeFn>,
+    ) -> Result<(), String> {
+        start_impl(l, host, port, || {
+            Ok(Loaded {
+                api: api::linked::api(),
+                origin: "statically linked (test)".into(),
+                xlua_tocsobj_safe,
+            })
+        })
     }
 
     pub fn is_active() -> bool {

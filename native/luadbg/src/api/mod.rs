@@ -94,11 +94,18 @@ lua_api! {
     fn lua_pushnil(L: *mut lua_State);
     fn lua_pushboolean(L: *mut lua_State, b: c_int);
     fn lua_pushinteger(L: *mut lua_State, n: lua_Integer);
+    fn lua_pushnumber(L: *mut lua_State, n: lua_Number);
     fn lua_pushlstring(L: *mut lua_State, s: *const c_char, len: usize) -> *const c_char;
     fn lua_pushcclosure(L: *mut lua_State, f: lua_CFunction, n: c_int);
     fn lua_tothread(L: *mut lua_State, idx: c_int) -> *mut lua_State;
     fn lua_isinteger(L: *mut lua_State, idx: c_int) -> c_int;
+    // --- P4: setValue, userdata inspection
+    fn lua_setlocal(L: *mut lua_State, ar: *const lua_Debug, n: c_int) -> *const c_char;
+    fn lua_touserdata(L: *mut lua_State, idx: c_int) -> *mut c_void;
 }
+
+/// Optional `xlua_tocsobj_safe(L, idx) -> int` symbol from xLua (`-1` if not a C# object).
+pub type XluaToCsObjSafeFn = unsafe extern "C" fn(*mut lua_State, c_int) -> c_int;
 
 /// `LUA_REGISTRYINDEX` for `LUAI_MAXSTACK = 1000000` (verified against `xlua_get_registry_index`).
 pub const LUA_REGISTRYINDEX: c_int = -1_000_000 - 1000;

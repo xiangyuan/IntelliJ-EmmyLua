@@ -67,16 +67,28 @@ unsafe fn source_bytes<'a>(ar: *const lua_Debug) -> &'a [u8] {
     std::slice::from_raw_parts(src as *const u8, (*ar).srclen)
 }
 
-fn current_snapshot(s: &Session) -> Arc<BreakpointSet> {
+fn refresh_cache(s: &Session, c: &mut HookCache) {
     let gen = s.bp_gen.load(Acquire);
+    if c.gen != gen {
+        c.snap = s.snapshot();
+        c.gen = gen;
+        c.sources.clear();
+    }
+}
+
+fn current_snapshot(s: &Session) -> Arc<BreakpointSet> {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.gen != gen {
-            c.snap = s.snapshot();
-            c.gen = gen;
-            c.sources.clear();
-        }
+        refresh_cache(s, &mut c);
         c.snap.clone()
+    })
+}
+
+fn line_has_breakpoint(s: &Session, line: i32) -> bool {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        refresh_cache(s, &mut c);
+        c.snap.lines.contains(&line)
     })
 }
 
@@ -224,40 +236,18 @@ unsafe fn hook_impl(l: *mut lua_State, ar: *mut lua_Debug) {
         return;
     }
 
-    let snap = current_snapshot(s);
-
     match (*ar).event {
-        LUA_HOOKCALL | LUA_HOOKTAILCALL => {
-            if (api.lua_getinfo)(l, c"S".as_ptr(), ar) == 0 {
-                return;
-            }
-            let (_, has_bp, is_internal, is_c) = lookup_source(ar, &snap);
-            if is_c || is_internal {
-                return;
-            }
-            let need_line = if s.pause_requested.load(Acquire) || has_bp {
-                true
-            } else if s.step_active.load(Acquire) {
-                s.step().map_or(false, |st| st.wants_line_at(l, stack_depth(api, l)))
-            } else {
-                false
-            };
-            apply_mask(s, l, if need_line { base | LUA_MASKLINE } else { base });
-        }
-        LUA_HOOKRET => {
-            // Level 0 is the function about to return; level 1 is the caller we are returning to.
-            let need_line = frame_needs_line(s, l, &snap, 1);
-            apply_mask(s, l, if need_line { base | LUA_MASKLINE } else { base });
-        }
         LUA_HOOKLINE => {
+            // Ultra-fast path: avoid cloning Arc<BreakpointSet> on non-breakpoint lines.
             let line = (*ar).currentline;
             let pause = s.pause_requested.load(Acquire);
             let stepping = s.step_active.load(Acquire);
-            let line_has_bp = snap.lines.contains(&line);
+            let line_has_bp = line_has_breakpoint(s, line);
             if !pause && !stepping && !line_has_bp {
                 return;
             }
 
+            let snap = current_snapshot(s);
             if (api.lua_getinfo)(l, c"S".as_ptr(), ar) == 0 {
                 return;
             }
@@ -281,12 +271,18 @@ unsafe fn hook_impl(l: *mut lua_State, ar: *mut lua_Debug) {
                         None => true,
                     };
                     if cond_ok {
-                        if let Some(tmpl) = &bp.log_message {
-                            let msg = eval::interpolate(api, l, tmpl);
-                            s.send_log(0, &msg);
-                        } else {
-                            hit = Some(bp.clone());
-                            bp_stop = true;
+                        let (hit_ok, hit_err) = bp.record_hit();
+                        if let Some(e) = hit_err {
+                            s.send_log(2, &format!("[luadbg] hit condition error at {}:{}: {e}", bp.file, line));
+                        }
+                        if hit_ok {
+                            if let Some(tmpl) = &bp.log_message {
+                                let msg = eval::interpolate(api, l, tmpl);
+                                s.send_log(0, &msg);
+                            } else {
+                                hit = Some(bp.clone());
+                                bp_stop = true;
+                            }
                         }
                     }
                 }
@@ -296,6 +292,30 @@ unsafe fn hook_impl(l: *mut lua_State, ar: *mut lua_Debug) {
             if pause || bp_stop || step_stop {
                 pause_loop(s, l, hit.as_ref(), &snap);
             }
+        }
+        LUA_HOOKCALL | LUA_HOOKTAILCALL => {
+            let snap = current_snapshot(s);
+            if (api.lua_getinfo)(l, c"S".as_ptr(), ar) == 0 {
+                return;
+            }
+            let (_, has_bp, is_internal, is_c) = lookup_source(ar, &snap);
+            if is_c || is_internal {
+                return;
+            }
+            let need_line = if s.pause_requested.load(Acquire) || has_bp {
+                true
+            } else if s.step_active.load(Acquire) {
+                s.step().map_or(false, |st| st.wants_line_at(l, stack_depth(api, l)))
+            } else {
+                false
+            };
+            apply_mask(s, l, if need_line { base | LUA_MASKLINE } else { base });
+        }
+        LUA_HOOKRET => {
+            let snap = current_snapshot(s);
+            // Level 0 is the function about to return; level 1 is the caller we are returning to.
+            let need_line = frame_needs_line(s, l, &snap, 1);
+            apply_mask(s, l, if need_line { base | LUA_MASKLINE } else { base });
         }
         _ => {}
     }
@@ -342,7 +362,14 @@ unsafe fn pause_loop(s: &Session, l: *mut lua_State, hit: Option<&Breakpoint>, s
     s.paused.store(true, Release);
 
     let mut cache = ValueCache::new(api, l);
-    let stacks = variables::build_stacks(api, l, snap, hit.map(|b| b.file.as_str()), &mut cache);
+    let stacks = variables::build_stacks(
+        api,
+        s.xlua_tocsobj_safe,
+        l,
+        snap,
+        hit.map(|b| b.file.as_str()),
+        &mut cache,
+    );
     s.send_frame(cmd::BREAK_NOTIFY, &proto::BreakNotify { cmd: cmd::BREAK_NOTIFY, stacks });
 
     loop {
@@ -364,6 +391,7 @@ unsafe fn pause_loop(s: &Session, l: *mut lua_State, hit: Option<&Breakpoint>, s
                 DebugAction::Break => {}
             },
             Ok(PauseCmd::Eval(req)) => handle_eval(s, l, &req, &mut cache),
+            Ok(PauseCmd::SetValue(req)) => handle_set_value(s, l, &req, &mut cache),
             Ok(PauseCmd::Detach) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if !s.is_connected() {
@@ -382,14 +410,35 @@ unsafe fn pause_loop(s: &Session, l: *mut lua_State, hit: Option<&Breakpoint>, s
 unsafe fn handle_eval(s: &Session, l: *mut lua_State, req: &proto::EvalReq, cache: &mut ValueCache) {
     let api = &s.api;
     let expand_depth = (req.depth - 1).max(0);
-    let rsp = if req.cacheId > 0 && cache.push(api, l, req.cacheId) {
-        let v = variables::describe(api, l, -1, req.expr.clone(), LUA_TSTRING, expand_depth, cache);
-        api.pop(l, 1);
-        proto::EvalRsp { cmd: cmd::EVAL_RSP, seq: req.seq, success: true, error: None, value: Some(v) }
+    let rsp = if req.cacheId > 0 {
+        if let Some(cs_handle) = cache.cs_handle(req.cacheId) {
+            match variables::describe_cs_handle(cs_handle, req.expr.clone(), cache) {
+                Some(v) => proto::EvalRsp { cmd: cmd::EVAL_RSP, seq: req.seq, success: true, error: None, value: Some(v) },
+                None => proto::EvalRsp {
+                    cmd: cmd::EVAL_RSP,
+                    seq: req.seq,
+                    success: false,
+                    error: Some("C# object is no longer available".into()),
+                    value: None,
+                },
+            }
+        } else if cache.push(api, l, req.cacheId) {
+            let v = variables::describe(api, s.xlua_tocsobj_safe, l, -1, req.expr.clone(), LUA_TSTRING, expand_depth, cache);
+            api.pop(l, 1);
+            proto::EvalRsp { cmd: cmd::EVAL_RSP, seq: req.seq, success: true, error: None, value: Some(v) }
+        } else {
+            proto::EvalRsp {
+                cmd: cmd::EVAL_RSP,
+                seq: req.seq,
+                success: false,
+                error: Some("cached value expired".into()),
+                value: None,
+            }
+        }
     } else {
         match eval::eval(api, l, req.stackLevel, &req.expr) {
             Ok(()) => {
-                let v = variables::describe(api, l, -1, req.expr.clone(), LUA_TSTRING, expand_depth, cache);
+                let v = variables::describe(api, s.xlua_tocsobj_safe, l, -1, req.expr.clone(), LUA_TSTRING, expand_depth, cache);
                 api.pop(l, 1);
                 proto::EvalRsp { cmd: cmd::EVAL_RSP, seq: req.seq, success: true, error: None, value: Some(v) }
             }
@@ -403,4 +452,24 @@ unsafe fn handle_eval(s: &Session, l: *mut lua_State, req: &proto::EvalReq, cach
         }
     };
     s.send_frame(cmd::EVAL_RSP, &rsp);
+}
+
+unsafe fn handle_set_value(s: &Session, l: *mut lua_State, req: &proto::SetValueReq, cache: &mut ValueCache) {
+    let api = &s.api;
+    let name_type = if req.nameType == 0 { LUA_TSTRING } else { req.nameType };
+    let rsp = match eval::set_value(api, l, req.stackLevel, cache, req.cacheId, &req.name, name_type, &req.value) {
+        Ok(()) => {
+            let v = variables::describe(api, s.xlua_tocsobj_safe, l, -1, req.name.clone(), name_type, 0, cache);
+            api.pop(l, 1);
+            proto::SetValueRsp { cmd: cmd::SET_VALUE_RSP, seq: req.seq, success: true, error: None, value: Some(v) }
+        }
+        Err(e) => proto::SetValueRsp {
+            cmd: cmd::SET_VALUE_RSP,
+            seq: req.seq,
+            success: false,
+            error: Some(e),
+            value: None,
+        },
+    };
+    s.send_frame(cmd::SET_VALUE_RSP, &rsp);
 }
