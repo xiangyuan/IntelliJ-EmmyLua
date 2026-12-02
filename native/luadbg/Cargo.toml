@@ -1,0 +1,31 @@
+[package]
+name = "luadbg"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lua 5.4 debugger core speaking the Emmy protocol; loaded into the Unity Editor next to xLua"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Compiles the vendored Lua 5.4.1 (LUA_IDSIZE=120) into the crate so that
+# integration tests can run without Unity. Never enable this for the shipped plugin.
+test-lua = ["dep:cc"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# keep unwinding so catch_unwind at every FFI boundary works
+panic = "unwind"
