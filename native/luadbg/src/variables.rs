@@ -1,4 +1,10 @@
-//! Stack frames and variable rendering for `BreakNotify`.
+//! Stack frames and variable rendering (`BreakNotify`, `EvalRsp`).
+//!
+//! Values are rendered without invoking metamethods (no `__tostring` / `__index` / `__pairs`),
+//! so inspecting can never run user code or raise errors. Tables and userdata get a `cacheId`:
+//! the value is anchored in a registry table for the duration of the pause, and the IDE expands it
+//! later with `EvalReq { cacheId }` (see `TableXValue.computeChildren`), independent of how the
+//! expression path would have to be spelled (non-string keys, metatables, varargs …).
 
 use std::ffi::{c_char, c_int, CStr};
 
@@ -9,12 +15,91 @@ use crate::proto::{Stack, VariableValue};
 const MAX_LEVELS: c_int = 200;
 const MAX_LOCALS: c_int = 250;
 const MAX_STRING: usize = 4096;
+/// Children listed per table; the rest is summarised in one placeholder entry.
+pub const MAX_CHILDREN: usize = 1000;
+/// Chunk name of luadbg's own Lua helpers (coroutine wrappers); hidden from stacks and stepping.
+pub const INTERNAL_CHUNK: &str = "=(luadbg)";
 
-unsafe fn cstr(p: *const c_char) -> String {
+/// Address used as the registry key of the per-pause value cache.
+static CACHE_KEY: u8 = 0;
+
+pub unsafe fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
     } else {
         CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+pub unsafe fn source_of(d: &lua_Debug) -> String {
+    if d.source.is_null() {
+        String::new()
+    } else {
+        String::from_utf8_lossy(std::slice::from_raw_parts(d.source as *const u8, d.srclen)).into_owned()
+    }
+}
+
+/// Values handed out with a `cacheId` during one pause. Cleared when execution resumes.
+pub struct ValueCache {
+    next: i32,
+}
+
+impl ValueCache {
+    /// Starts a fresh cache (drops whatever a previous pause left behind).
+    pub unsafe fn new(api: &LuaApi, l: *mut lua_State) -> Self {
+        Self::clear(api, l);
+        Self { next: 1 }
+    }
+
+    fn key() -> VoidPtr {
+        &CACHE_KEY as *const u8 as VoidPtr
+    }
+
+    pub unsafe fn clear(api: &LuaApi, l: *mut lua_State) {
+        if (api.lua_checkstack)(l, 2) == 0 {
+            return;
+        }
+        (api.lua_pushnil)(l);
+        (api.lua_rawsetp)(l, LUA_REGISTRYINDEX, Self::key());
+    }
+
+    /// Anchors the value at `idx` and returns its id.
+    pub unsafe fn store(&mut self, api: &LuaApi, l: *mut lua_State, idx: c_int) -> i32 {
+        if (api.lua_checkstack)(l, 3) == 0 {
+            return 0;
+        }
+        let idx = (api.lua_absindex)(l, idx);
+        if (api.lua_rawgetp)(l, LUA_REGISTRYINDEX, Self::key()) != LUA_TTABLE {
+            api.pop(l, 1);
+            (api.lua_createtable)(l, 64, 0);
+            (api.lua_pushvalue)(l, -1);
+            (api.lua_rawsetp)(l, LUA_REGISTRYINDEX, Self::key());
+        }
+        let id = self.next;
+        self.next += 1;
+        (api.lua_pushvalue)(l, idx);
+        (api.lua_rawseti)(l, -2, id as lua_Integer);
+        api.pop(l, 1);
+        id
+    }
+
+    /// Pushes the value with `id`; returns false (and pushes nothing) if it is unknown.
+    pub unsafe fn push(&self, api: &LuaApi, l: *mut lua_State, id: i32) -> bool {
+        if id <= 0 || (api.lua_checkstack)(l, 3) == 0 {
+            return false;
+        }
+        if (api.lua_rawgetp)(l, LUA_REGISTRYINDEX, Self::key()) != LUA_TTABLE {
+            api.pop(l, 1);
+            return false;
+        }
+        let t = (api.lua_rawgeti)(l, -1, id as lua_Integer);
+        api.insert(l, -2);
+        api.pop(l, 1);
+        if t == LUA_TNIL {
+            api.pop(l, 1);
+            return false;
+        }
+        true
     }
 }
 
@@ -28,6 +113,7 @@ pub unsafe fn build_stacks(
     l: *mut lua_State,
     snap: &BreakpointSet,
     top_file: Option<&str>,
+    cache: &mut ValueCache,
 ) -> Vec<Stack> {
     let mut stacks = Vec::new();
     for level in 0..MAX_LEVELS {
@@ -40,22 +126,21 @@ pub unsafe fn build_stacks(
         }
         let what = cstr(d.what);
         let is_c = what == "C";
-        let source = if d.source.is_null() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(std::slice::from_raw_parts(d.source as *const u8, d.srclen))
-                .into_owned()
-        };
+        let source = source_of(&d);
+        if source == INTERNAL_CHUNK {
+            continue;
+        }
 
-        let file = if is_c {
-            "[C]".to_owned()
-        } else if let (0, Some(f)) = (level, top_file) {
-            f.to_owned()
+        let (file, resolved_file) = if is_c {
+            ("[C]".to_owned(), None)
+        } else if let (true, Some(f)) = (stacks.is_empty(), top_file) {
+            (f.to_owned(), Some(f.to_owned()))
         } else {
             let segs = normalize(&source, &snap.exts);
-            snap.resolve_file(&segs)
-                .map(str::to_owned)
-                .unwrap_or_else(|| display_path(&source, &snap.exts))
+            match snap.resolve_file(&segs) {
+                Some(f) => (f.to_owned(), Some(f.to_owned())),
+                None => (display_path(&source, &snap.exts), None),
+            }
         };
 
         let name = cstr(d.name);
@@ -70,7 +155,7 @@ pub unsafe fn build_stacks(
         let (locals, upvalues) = if is_c {
             (Vec::new(), Vec::new())
         } else {
-            (collect_locals(api, l, &d), collect_upvalues(api, l, &mut d))
+            (collect_locals(api, l, &d, cache), collect_upvalues(api, l, &mut d, cache))
         };
 
         stacks.push(Stack {
@@ -80,14 +165,18 @@ pub unsafe fn build_stacks(
             level,
             localVariables: locals,
             upvalueVariables: upvalues,
+            resolvedFile: resolved_file,
         });
     }
     stacks
 }
 
-unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug) -> Vec<VariableValue> {
+unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug, cache: &mut ValueCache) -> Vec<VariableValue> {
     let top = (api.lua_gettop)(l);
-    let mut out = Vec::new();
+    let mut out: Vec<VariableValue> = Vec::new();
+    if (api.lua_checkstack)(l, 8) == 0 {
+        return out;
+    }
     for n in 1..=MAX_LOCALS {
         let p = (api.lua_getlocal)(l, d, n);
         if p.is_null() {
@@ -95,7 +184,9 @@ unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug) -> Vec<
         }
         let name = cstr(p);
         if !name.starts_with('(') {
-            out.push(describe(api, l, -1, name));
+            // an inner block's local shadows an outer one with the same name
+            out.retain(|v| v.name != name);
+            out.push(describe(api, l, -1, name, LUA_TSTRING, 0, cache));
         }
         api.pop(l, 1);
     }
@@ -103,10 +194,10 @@ unsafe fn collect_locals(api: &LuaApi, l: *mut lua_State, d: &lua_Debug) -> Vec<
     out
 }
 
-unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug) -> Vec<VariableValue> {
+unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug, cache: &mut ValueCache) -> Vec<VariableValue> {
     let top = (api.lua_gettop)(l);
     let mut out = Vec::new();
-    if (api.lua_getinfo)(l, c"f".as_ptr(), d) != 0 {
+    if (api.lua_checkstack)(l, 8) != 0 && (api.lua_getinfo)(l, c"f".as_ptr(), d) != 0 {
         let func = (api.lua_gettop)(l);
         for n in 1..=255 {
             let p = (api.lua_getupvalue)(l, func, n);
@@ -115,7 +206,7 @@ unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug) -
             }
             let name = cstr(p);
             if !name.is_empty() && name != "_ENV" {
-                out.push(describe(api, l, -1, name));
+                out.push(describe(api, l, -1, name, LUA_TSTRING, 0, cache));
             }
             api.pop(l, 1);
         }
@@ -124,38 +215,164 @@ unsafe fn collect_upvalues(api: &LuaApi, l: *mut lua_State, d: &mut lua_Debug) -
     out
 }
 
-/// Renders the value at `idx` without invoking metamethods.
+/// Renders the value at `idx` (children down to `depth` levels) without invoking metamethods.
 ///
 /// # Safety
 /// `idx` must be a valid stack index of `l`.
-pub unsafe fn describe(api: &LuaApi, l: *mut lua_State, idx: c_int, name: String) -> VariableValue {
+pub unsafe fn describe(
+    api: &LuaApi,
+    l: *mut lua_State,
+    idx: c_int,
+    name: String,
+    name_type: c_int,
+    depth: i32,
+    cache: &mut ValueCache,
+) -> VariableValue {
+    if (api.lua_checkstack)(l, 8) == 0 {
+        return placeholder(name, "<stack overflow>");
+    }
+    let idx = (api.lua_absindex)(l, idx);
     let t = (api.lua_type)(l, idx);
-    let type_name = cstr((api.lua_typename)(l, t));
+    let mut type_name = cstr((api.lua_typename)(l, t));
+    let mut cache_id = 0;
+    let mut children = None;
     let value = match t {
         LUA_TNIL => "nil".to_owned(),
         LUA_TBOOLEAN => if (api.lua_toboolean)(l, idx) != 0 { "true" } else { "false" }.to_owned(),
-        LUA_TNUMBER => {
-            // lua_tolstring converts in place: convert a copy
-            (api.lua_pushvalue)(l, idx);
-            let s = to_string(api, l, -1);
-            api.pop(l, 1);
-            s
-        }
+        LUA_TNUMBER => copy_to_string(api, l, idx),
         LUA_TSTRING => to_string(api, l, idx),
+        LUA_TFUNCTION => function_value(api, l, idx),
+        LUA_TTABLE => {
+            cache_id = cache.store(api, l, idx);
+            if depth > 0 {
+                children = Some(table_children(api, l, idx, depth - 1, cache));
+            }
+            format!("table: {:p}", (api.lua_topointer)(l, idx))
+        }
+        LUA_TUSERDATA => {
+            cache_id = cache.store(api, l, idx);
+            if depth > 0 {
+                let mut c = Vec::new();
+                push_metatable_child(api, l, idx, depth - 1, cache, &mut c);
+                children = Some(c);
+            }
+            match metatable_name(api, l, idx) {
+                // xLua registers one metatable per C# type via luaL_newmetatable(type.FullName)
+                Some(cs) => {
+                    type_name = "C#".to_owned();
+                    format!("{cs}: {:p}", (api.lua_topointer)(l, idx))
+                }
+                None => format!("userdata: {:p}", (api.lua_topointer)(l, idx)),
+            }
+        }
         _ => format!("{}: {:p}", type_name, (api.lua_topointer)(l, idx)),
     };
     VariableValue {
         name,
-        nameType: LUA_TSTRING,
+        nameType: name_type,
         value,
         valueType: t,
         valueTypeName: type_name,
+        cacheId: cache_id,
+        children,
+    }
+}
+
+fn placeholder(name: String, value: &str) -> VariableValue {
+    VariableValue {
+        name,
+        nameType: LUA_TSTRING,
+        value: value.to_owned(),
+        valueType: LUA_TNIL,
+        valueTypeName: String::new(),
         cacheId: 0,
         children: None,
     }
 }
 
-unsafe fn to_string(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
+unsafe fn table_children(api: &LuaApi, l: *mut lua_State, t: c_int, depth: i32, cache: &mut ValueCache) -> Vec<VariableValue> {
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    (api.lua_pushnil)(l);
+    while (api.lua_next)(l, t) != 0 {
+        // stack: key (-2), value (-1)
+        if out.len() < MAX_CHILDREN {
+            let (kname, ktype) = key_name(api, l, -2);
+            out.push(describe(api, l, -1, kname, ktype, depth, cache));
+        } else {
+            skipped += 1;
+        }
+        api.pop(l, 1);
+    }
+    if skipped > 0 {
+        out.push(placeholder("(more)".into(), &format!("{skipped} more entries not shown")));
+    }
+    push_metatable_child(api, l, t, depth, cache, &mut out);
+    out
+}
+
+unsafe fn push_metatable_child(
+    api: &LuaApi,
+    l: *mut lua_State,
+    idx: c_int,
+    depth: i32,
+    cache: &mut ValueCache,
+    out: &mut Vec<VariableValue>,
+) {
+    if (api.lua_getmetatable)(l, idx) != 0 {
+        out.push(describe(api, l, -1, "(metatable)".into(), LUA_TSTRING, depth, cache));
+        api.pop(l, 1);
+    }
+}
+
+unsafe fn metatable_name(api: &LuaApi, l: *mut lua_State, idx: c_int) -> Option<String> {
+    if (api.lua_getmetatable)(l, idx) == 0 {
+        return None;
+    }
+    let name = if api.raw_get_str(l, -1, "__name") == LUA_TSTRING {
+        Some(to_string(api, l, -1))
+    } else {
+        None
+    };
+    api.pop(l, 2);
+    name.filter(|n| !n.is_empty())
+}
+
+/// Name + `nameType` for a table key (the IDE renders non-string names as `[name]`).
+unsafe fn key_name(api: &LuaApi, l: *mut lua_State, idx: c_int) -> (String, c_int) {
+    let t = (api.lua_type)(l, idx);
+    match t {
+        LUA_TSTRING => (to_string(api, l, idx), LUA_TSTRING),
+        // never lua_tolstring a key in place: it would break lua_next
+        LUA_TNUMBER => (copy_to_string(api, l, idx), LUA_TNUMBER),
+        LUA_TBOOLEAN => ((if (api.lua_toboolean)(l, idx) != 0 { "true" } else { "false" }).into(), LUA_TBOOLEAN),
+        _ => (format!("{}: {:p}", cstr((api.lua_typename)(l, t)), (api.lua_topointer)(l, idx)), t),
+    }
+}
+
+unsafe fn function_value(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
+    let ptr = (api.lua_topointer)(l, idx);
+    let mut d = lua_Debug::zeroed();
+    (api.lua_pushvalue)(l, idx);
+    if (api.lua_getinfo)(l, c">S".as_ptr(), &mut d) == 0 {
+        return format!("function: {ptr:p}");
+    }
+    if cstr(d.what) == "C" {
+        format!("function: builtin {ptr:p}")
+    } else {
+        format!("function: {}:{}", display_path(&source_of(&d), &[]), d.linedefined)
+    }
+}
+
+/// `tostring` for numbers / strings without converting the stack slot in place.
+unsafe fn copy_to_string(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
+    (api.lua_pushvalue)(l, idx);
+    let s = to_string(api, l, -1);
+    api.pop(l, 1);
+    s
+}
+
+pub unsafe fn to_string(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
     let mut len = 0usize;
     let p = (api.lua_tolstring)(l, idx, &mut len);
     if p.is_null() {
@@ -168,5 +385,22 @@ unsafe fn to_string(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
         s
     } else {
         String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Short single-line rendering used for log points and error messages.
+pub unsafe fn brief(api: &LuaApi, l: *mut lua_State, idx: c_int) -> String {
+    let idx = (api.lua_absindex)(l, idx);
+    match (api.lua_type)(l, idx) {
+        LUA_TNIL => "nil".into(),
+        LUA_TBOOLEAN => if (api.lua_toboolean)(l, idx) != 0 { "true" } else { "false" }.into(),
+        LUA_TNUMBER => copy_to_string(api, l, idx),
+        LUA_TSTRING => to_string(api, l, idx),
+        LUA_TFUNCTION => function_value(api, l, idx),
+        LUA_TUSERDATA => match metatable_name(api, l, idx) {
+            Some(cs) => format!("{cs}: {:p}", (api.lua_topointer)(l, idx)),
+            None => format!("userdata: {:p}", (api.lua_topointer)(l, idx)),
+        },
+        t => format!("{}: {:p}", cstr((api.lua_typename)(l, t)), (api.lua_topointer)(l, idx)),
     }
 }

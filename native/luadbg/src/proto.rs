@@ -121,6 +121,16 @@ pub struct Stack {
     pub level: i32,
     pub localVariables: Vec<VariableValue>,
     pub upvalueVariables: Vec<VariableValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolvedFile: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitRsp {
+    pub cmd: i32,
+    pub version: String,
+    pub luaVersion: String,
+    pub engine: String,
 }
 
 #[derive(Debug, Serialize)]

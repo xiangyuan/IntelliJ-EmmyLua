@@ -41,11 +41,18 @@ cargo test --features test-lua
 ## IDE
 
 1. Open the Lua root directory (`<project>/<LuaPath>`, the parent of `Game/`).
-2. Run/Debug Configurations → **Emmy Debugger(NEW)** → `Tcp ( Debugger connect IDE )`, host `localhost`, port `9966`.
-3. Click Debug (the IDE starts listening), then press Play in Unity. Start order does not matter: luadbg retries the connection every second.
+2. Run/Debug Configurations → **Lua Engine Debugger** (listens on `127.0.0.1:9966` persistently across reconnects).
+   *(With an older plugin build, use **Emmy Debugger(NEW)** → `Tcp ( Debugger connect IDE )`, host `localhost`, port `9966`.)*
+3. Click Debug, then press Play in Unity. Start order does not matter: luadbg retries every second and the IDE keeps listening across Play-mode restarts.
 
-Supported in P0: line breakpoints, log points (raw text), call stack, locals and upvalues (top level), Step Over/Into/Out, Pause, Stop/Detach, Play re-entry.
-Planned: P1 adds expression evaluation, table expansion and conditional breakpoints. P2 adds coroutine propagation and coroutine stepping.
+Supported:
+- Line breakpoints, conditional breakpoints, log points with `{expr}` interpolation (`{{` / `}}` escape)
+- Call stack, locals, upvalues, table & metatable expansion (`cacheId`, never invokes `__index`/`__tostring`), xLua C# type names (`__name`), Watch / Evaluate Expression
+- Adaptive `CALL | RET` + per-frame `LINE` hook (no line-hook overhead in files without breakpoints; zero hook when no IDE/breakpoints)
+- Coroutines: `coroutine.resume` / `coroutine.wrap` hook propagation (works even for coroutines created before connecting or suspended at `yield`), coroutine-aware Step Into / Over / Out across `yield` and coroutine finish
+- Pause, Stop / Detach, persistent server listening & reconnect, Play-mode state re-attach
+
+Planned (P4): Windows build, `setValue`, hit-count conditions.
 
 ## Chunk name → file mapping
 

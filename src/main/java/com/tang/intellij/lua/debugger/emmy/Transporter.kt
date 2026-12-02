@@ -30,6 +30,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.StandardSocketOptions
 import java.nio.ByteBuffer
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
@@ -49,8 +50,10 @@ abstract class Transporter {
 
     var logger: DebugLogger? = null
 
-    protected val messageQueue = LinkedBlockingQueue<IMessage>()
+    @Volatile
+    protected var messageQueue = LinkedBlockingQueue<IMessage>()
 
+    @Volatile
     protected var stopped = false
 
     open fun start() {
@@ -87,14 +90,20 @@ abstract class Transporter {
 
 abstract class SocketChannelTransporter : Transporter() {
 
+    @Volatile
     protected var socket: SocketChannel? = null
 
-    protected fun run() {
+    protected fun run(freshQueue: Boolean = false) {
+        if (freshQueue) {
+            messageQueue = LinkedBlockingQueue()
+        }
+        val queue = messageQueue
+        val channel = socket
         ApplicationManager.getApplication().executeOnPooledThread {
-            doReceive()
+            doReceive(queue, channel)
         }
         ApplicationManager.getApplication().executeOnPooledThread {
-            doSend()
+            doSend(queue, channel)
         }
     }
 
@@ -102,37 +111,68 @@ abstract class SocketChannelTransporter : Transporter() {
         return socket?.socket()?.getInputStream()
     }
 
-    protected open fun write(ba: ByteArray) {
-        socket?.write(ByteBuffer.wrap(ba))
+    protected open fun getInputStream(channel: SocketChannel?): InputStream? {
+        return channel?.socket()?.getInputStream() ?: getInputStream()
     }
 
-    private fun doReceive() {
-        val iss = getInputStream() ?: return
+    protected open fun write(ba: ByteArray) {
+        val ch = socket ?: return
+        writeChannel(ch, ba)
+    }
+
+    protected open fun write(channel: SocketChannel?, ba: ByteArray) {
+        if (channel != null) {
+            writeChannel(channel, ba)
+        } else {
+            write(ba)
+        }
+    }
+
+    private fun writeChannel(channel: SocketChannel, ba: ByteArray) {
+        val buf = ByteBuffer.wrap(ba)
+        while (buf.hasRemaining()) {
+            channel.write(buf)
+        }
+    }
+
+    private fun doReceive(queue: LinkedBlockingQueue<IMessage>, channel: SocketChannel?) {
+        val iss = getInputStream(channel)
+        if (iss == null) {
+            queue.put(StopSign())
+            return
+        }
         val reader = BufferedReader(InputStreamReader(iss, "UTF-8"))
-        while (true) {
-            try {
-                val cmdValue = reader.readLine()
+        try {
+            while (true) {
+                val cmdValue = reader.readLine() ?: break
                 val cmd = cmdValue.toInt()
-                val json = reader.readLine()
+                val json = reader.readLine() ?: break
                 val type = MessageCMD.values().find { it.ordinal == cmd }
                 onReceiveMessage(type ?: MessageCMD.Unknown, json)
-            } catch (e: Exception) {
-                onDisconnect()
-                break
             }
+        } catch (_: Exception) {
+            // Peer closed or socket errored; handled in finally.
+        } finally {
+            try {
+                channel?.close()
+            } catch (_: Exception) {
+            }
+            if (channel == null || socket === channel) {
+                onDisconnect()
+            }
+            queue.put(StopSign())
         }
-        send(StopSign())
         println(">>> stop receive")
     }
 
-    private fun doSend() {
-        while(true) {
-            val msg = messageQueue.take()
+    private fun doSend(queue: LinkedBlockingQueue<IMessage>, channel: SocketChannel?) {
+        while (true) {
+            val msg = queue.take()
             if (msg is StopSign)
                 break
             try {
                 val json = msg.toJSON()
-                write("${msg.cmd}\n$json\n".toByteArray())
+                write(channel, "${msg.cmd}\n$json\n".toByteArray(Charsets.UTF_8))
             } catch (e: IOException) {
                 break
             }
@@ -142,7 +182,11 @@ abstract class SocketChannelTransporter : Transporter() {
 
     override fun close() {
         super.close()
-        socket?.close()
+        messageQueue.put(StopSign())
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
         socket = null
     }
 
@@ -161,7 +205,7 @@ class SocketClientTransporter(val host: String, val port: Int) : SocketChannelTr
         val server = SocketChannel.open()
         val address = InetAddress.getByName(host)
         var connected = false
-        if (server.connect(InetSocketAddress(address,port))) {
+        if (server.connect(InetSocketAddress(address, port))) {
             this.server = server
             this.socket = server
             run()
@@ -176,10 +220,15 @@ class SocketClientTransporter(val host: String, val port: Int) : SocketChannelTr
     }
 }
 
-class SocketServerTransporter(val host: String, val port: Int) : SocketChannelTransporter() {
+class SocketServerTransporter(
+    val host: String,
+    val port: Int,
+    val keepListening: Boolean = false
+) : SocketChannelTransporter() {
     private var server = ServerSocketChannel.open()
 
     override fun start() {
+        server.setOption(StandardSocketOptions.SO_REUSEADDR, true)
         server.bind(InetSocketAddress(InetAddress.getByName(host), port))
         logger?.println("Server($host:$port) open successfully, wait for connection...", LogConsoleType.NORMAL, ConsoleViewContentType.SYSTEM_OUTPUT)
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -187,6 +236,7 @@ class SocketServerTransporter(val host: String, val port: Int) : SocketChannelTr
                 val channel = try {
                     server.accept()
                 } catch (e: Exception) {
+                    if (stopped) break
                     continue
                 }
                 if (socket != null) {
@@ -197,16 +247,27 @@ class SocketServerTransporter(val host: String, val port: Int) : SocketChannelTr
                     }
                 } else {
                     socket = channel
-                    run()
+                    run(freshQueue = keepListening)
                     onConnect(true)
                 }
             }
         }
     }
 
+    override fun onDisconnect() {
+        super.onDisconnect()
+        if (keepListening && !stopped) {
+            logger?.println("Waiting for next connection on $host:$port...", LogConsoleType.NORMAL, ConsoleViewContentType.SYSTEM_OUTPUT)
+            handler?.onDisconnect()
+        }
+    }
+
     override fun close() {
         super.close()
-        server.close()
+        try {
+            server.close()
+        } catch (_: Exception) {
+        }
     }
 }
 

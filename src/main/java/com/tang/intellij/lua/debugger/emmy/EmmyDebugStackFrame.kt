@@ -16,6 +16,8 @@
 
 package com.tang.intellij.lua.debugger.emmy
 
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.ColoredTextContainer
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.xdebugger.XSourcePosition
@@ -24,14 +26,39 @@ import com.intellij.xdebugger.frame.XStackFrame
 import com.intellij.xdebugger.frame.XValueChildrenList
 import com.intellij.xdebugger.impl.XSourcePositionImpl
 import com.tang.intellij.lua.debugger.emmy.value.LuaXValue
+import com.tang.intellij.lua.psi.LuaFileManager
 import com.tang.intellij.lua.psi.LuaFileUtil
 
 class EmmyDebugStackFrame(val data: Stack, val process: EmmyDebugProcessBase) : XStackFrame() {
     private val values = XValueChildrenList()
     private var evaluator: EmmyEvaluator? = null
     private val sourcePosition by lazy {
-        val file = LuaFileUtil.findFile(process.session.project, data.file)
-        if (file == null) null else XSourcePositionImpl.create(file, data.line - 1)
+        if (data.line <= 0) return@lazy null
+        val file = resolveFile() ?: return@lazy null
+        XSourcePositionImpl.create(file, data.line - 1)
+    }
+
+    private fun resolveFile(): VirtualFile? {
+        val project = process.session.project
+        val resolved = data.resolvedFile
+        if (!resolved.isNullOrEmpty()) {
+            LocalFileSystem.getInstance().findFileByPath(resolved)?.let { return it }
+            LuaFileUtil.findFile(project, resolved)?.let { return it }
+        }
+        LuaFileUtil.findFile(project, data.file)?.let { return it }
+        val raw = data.file.removePrefix("@")
+        if (raw.isNotEmpty() && !raw.contains('/') && !raw.contains('\\') && raw.contains('.')) {
+            val matchedExt = LuaFileManager.extensions
+                .filter { it.isNotEmpty() }
+                .sortedByDescending { it.length }
+                .firstOrNull { raw.endsWith(it) }
+            val stem = if (matchedExt != null) raw.substring(0, raw.length - matchedExt.length) else raw
+            if (stem.contains('.')) {
+                val slashPath = stem.replace('.', '/')
+                LuaFileUtil.findFile(project, slashPath)?.let { return it }
+            }
+        }
+        return null
     }
 
     init {

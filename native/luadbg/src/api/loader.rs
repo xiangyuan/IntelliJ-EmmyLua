@@ -27,6 +27,7 @@ mod imp {
 
     unsafe fn try_handle(handle: *mut c_void, origin: String) -> Result<Loaded, String> {
         let api = LuaApi::resolve(|sym| libc::dlsym(handle, sym.as_ptr()))?;
+        super::super::check_registry_index(libc::dlsym(handle, c"xlua_get_registry_index".as_ptr()))?;
         Ok(Loaded { api, origin })
     }
 
@@ -149,6 +150,7 @@ mod imp {
                     continue;
                 }
                 let api = LuaApi::resolve(|sym| GetProcAddress(module, sym.as_ptr()))?;
+                super::super::check_registry_index(GetProcAddress(module, c"xlua_get_registry_index".as_ptr()))?;
                 return Ok(Loaded { api, origin: (*name).to_owned() });
             }
         }

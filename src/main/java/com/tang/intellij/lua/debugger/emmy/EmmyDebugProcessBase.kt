@@ -19,7 +19,6 @@ package com.tang.intellij.lua.debugger.emmy
 import com.google.gson.Gson
 import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.util.Key
 import com.intellij.xdebugger.XDebugSession
 import com.intellij.xdebugger.XDebuggerManager
 import com.intellij.xdebugger.XSourcePosition
@@ -30,17 +29,19 @@ import com.tang.intellij.lua.debugger.*
 import com.tang.intellij.lua.psi.LuaFileManager
 import com.tang.intellij.lua.psi.LuaFileUtil
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(session), ITransportHandler {
     private val editorsProvider = LuaDebuggerEditorsProvider()
-    private val evalHandlers = mutableListOf<IEvalResultHandler>()
-    private val breakpoints = mutableMapOf<Int, BreakPoint>()
-    private var idCounter = 0;
+    private val evalHandlers = CopyOnWriteArrayList<IEvalResultHandler>()
+    private val breakpoints = ConcurrentHashMap<Pair<String, Int>, BreakPoint>()
+    @Volatile
+    private var connected = false
     protected var transporter: Transporter? = null
 
-    companion object {
-        private val ID = Key.create<Int>("lua.breakpoint")
-    }
+    protected open val keepListeningOnDisconnect: Boolean
+        get() = false
 
     override fun sessionInitialized() {
         super.sessionInitialized()
@@ -51,42 +52,88 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
 
     protected abstract fun setupTransporter()
 
+    private fun createBreakPoint(sourcePosition: XSourcePosition, breakpoint: XLineBreakpoint<*>): BreakPoint? {
+        val shortPath = sourcePosition.file.canonicalPath ?: return null
+        val line = breakpoint.line + 1
+        return if (breakpoint.isLogMessage) {
+            BreakPoint(shortPath, line, null, breakpoint.logExpressionObject?.expression)
+        } else {
+            BreakPoint(shortPath, line, breakpoint.conditionExpression?.expression)
+        }
+    }
+
+    private fun sameBreakPoint(a: BreakPoint?, b: BreakPoint): Boolean {
+        return a != null &&
+            a.file == b.file &&
+            a.line == b.line &&
+            a.condition == b.condition &&
+            a.logMessage == b.logMessage
+    }
+
     private fun sendInitReq() {
         // send init
         val path = LuaFileUtil.getPluginVirtualFile("debugger/emmy/emmyHelper.lua")
-        if (path != null) {
-            val code = File(path).readText()
-            val extList = LuaFileManager.extensions
-            transporter?.send(InitMessage(code, extList))
-        }
-        // send bps
-        val breakpoints = XDebuggerManager.getInstance(session.project)
+        val code = if (path != null) File(path).readText() else ""
+        val extList = LuaFileManager.extensions
+        transporter?.send(InitMessage(code, extList))
+
+        // sync and send all enabled bps once
+        breakpoints.clear()
+        val xBreakpoints = XDebuggerManager.getInstance(session.project)
             .breakpointManager
             .getBreakpoints(LuaLineBreakpointType::class.java)
-        breakpoints.forEach { breakpoint ->
-            breakpoint.sourcePosition?.let { position ->
-                registerBreakpoint(position, breakpoint)
-            }
+        val toSend = mutableListOf<BreakPoint>()
+        xBreakpoints.forEach { breakpoint ->
+            if (!breakpoint.isEnabled) return@forEach
+            val position = breakpoint.sourcePosition ?: return@forEach
+            val bp = createBreakPoint(position, breakpoint) ?: return@forEach
+            breakpoints[bp.file to bp.line] = bp
+            toSend.add(bp)
         }
+        if (toSend.isNotEmpty()) {
+            transporter?.send(AddBreakPointReq(toSend))
+        }
+
         // send ready
         transporter?.send(Message(MessageCMD.ReadyReq))
     }
 
     override fun onConnect(suc: Boolean) {
         if (suc) {
+            connected = true
             ApplicationManager.getApplication().runReadAction {
                 sendInitReq()
             }
-        } else stop()
+        } else {
+            stop()
+        }
     }
 
     override fun onDisconnect() {
-        stop()
-        session?.stop()
+        connected = false
+        evalHandlers.clear()
+        if (keepListeningOnDisconnect) {
+            ApplicationManager.getApplication().invokeLater {
+                if (session.isSuspended) {
+                    session.resume()
+                }
+            }
+        } else {
+            stop()
+            session.stop()
+        }
     }
 
     override fun onReceiveMessage(cmd: MessageCMD, json: String) {
         when (cmd) {
+            MessageCMD.InitRsp -> {
+                val rsp = Gson().fromJson(json, InitRsp::class.java)
+                val engine = rsp.engine ?: "lua"
+                val version = rsp.version?.takeIf { it.isNotEmpty() }?.let { " $it" } ?: ""
+                val luaVersion = rsp.luaVersion?.takeIf { it.isNotEmpty() }?.let { ", $it" } ?: ""
+                println("Debugger ready ($engine$version$luaVersion).", LogConsoleType.NORMAL, ConsoleViewContentType.SYSTEM_OUTPUT)
+            }
+
             MessageCMD.BreakNotify -> {
                 val data = Gson().fromJson(json, BreakNotify::class.java)
                 onBreak(data)
@@ -109,36 +156,20 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
     }
 
     override fun registerBreakpoint(sourcePosition: XSourcePosition, breakpoint: XLineBreakpoint<*>) {
-        val file = sourcePosition.file
-        val shortPath = file.canonicalPath
-        if (shortPath != null) {
-            val newId = idCounter++
-            breakpoint.putUserData(ID, newId)
-
-            if (breakpoint.isLogMessage) {
-                breakpoints[newId] =
-                    BreakPoint(shortPath, breakpoint.line + 1, null, breakpoint.logExpressionObject?.expression)
-            } else {
-                breakpoints[newId] =
-                    BreakPoint(shortPath, breakpoint.line + 1, breakpoint.conditionExpression?.expression)
-            }
-            val bp = breakpoints.getOrDefault(newId, null)
-            if (bp != null) {
-                send(AddBreakPointReq(listOf(bp)))
-            }
+        val bp = createBreakPoint(sourcePosition, breakpoint) ?: return
+        val key = bp.file to bp.line
+        val prev = breakpoints.put(key, bp)
+        if (connected && !sameBreakPoint(prev, bp)) {
+            send(AddBreakPointReq(listOf(bp)))
         }
     }
 
     override fun unregisterBreakpoint(sourcePosition: XSourcePosition, breakpoint: XLineBreakpoint<*>) {
-        val file = sourcePosition.file
-        val shortPath = file.canonicalPath
-        if (shortPath != null) {
-            val id = breakpoint.getUserData(ID)
-            val bp = breakpoints.getOrDefault(id, null)
-            if (bp != null) {
-                breakpoints.remove(id)
-                send(RemoveBreakPointReq(listOf(bp)))
-            }
+        val shortPath = sourcePosition.file.canonicalPath ?: return
+        val line = breakpoint.line + 1
+        val removed = breakpoints.remove(shortPath to line)
+        if (connected && removed != null) {
+            send(RemoveBreakPointReq(listOf(removed)))
         }
     }
 
@@ -188,7 +219,11 @@ abstract class EmmyDebugProcessBase(session: XDebugSession) : LuaDebugProcess(se
     }
 
     override fun stop() {
-        send(DebugActionMessage(DebugAction.Stop))
+        val wasConnected = connected
+        connected = false
+        if (wasConnected) {
+            send(DebugActionMessage(DebugAction.Stop))
+        }
         send(StopSign())
         transporter?.close()
         transporter = null

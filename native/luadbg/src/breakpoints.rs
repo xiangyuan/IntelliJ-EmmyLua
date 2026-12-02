@@ -175,6 +175,11 @@ impl BreakpointSet {
             .max_by_key(|(score, _)| *score)
             .map(|(_, b)| b.file.as_str())
     }
+
+    /// True if any breakpoint matches the file represented by `src`.
+    pub fn has_file(&self, src: &[String]) -> bool {
+        self.bps.iter().any(|b| suffix_score(&b.segs, src) > 0)
+    }
 }
 
 #[cfg(test)]

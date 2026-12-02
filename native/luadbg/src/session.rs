@@ -20,11 +20,11 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use crate::api::{lua_State, LuaApi, LUA_MASKLINE};
+use crate::api::{lua_State, LuaApi, LUA_MASKCALL, LUA_MASKRET};
 use crate::breakpoints::BreakpointSet;
 use crate::proto::{self, cmd, DebugAction};
 use crate::stepping::Step;
-use crate::{hook, logging};
+use crate::{coroutine, hook, logging};
 
 pub enum PauseCmd {
     Action(DebugAction),
@@ -42,25 +42,30 @@ pub struct Session {
     pub main_l: AtomicPtr<lua_State>,
     /// IDE connected and sent `ReadyReq`.
     pub active: AtomicBool,
+    /// True once luadbg has installed a hook on any state (used by the coroutine fast path).
+    pub ever_hooked: AtomicBool,
     /// Layout self-check failed: never touch Lua again.
     pub broken: AtomicBool,
     pub self_checked: AtomicBool,
     pub pause_requested: AtomicBool,
     pub paused: AtomicBool,
+    /// A resume action (Continue/Step) was queued for the paused Lua thread, which may not have
+    /// cleared `paused` yet.
+    pub resuming: AtomicBool,
     /// Desired hook state changed; applied on the Lua thread by `luadbg_poll`.
     pub hook_dirty: AtomicBool,
     pub step_active: AtomicBool,
     step: Mutex<Option<Step>>,
 
     bps: Mutex<Arc<BreakpointSet>>,
-    has_bps: AtomicBool,
+    pub has_bps: AtomicBool,
     /// Bumped on every breakpoint / extension change; the hook caches per generation.
     pub bp_gen: AtomicU64,
 
     writer: Mutex<Option<TcpStream>>,
     cmd_tx: Mutex<Sender<PauseCmd>>,
     pub cmd_rx: Mutex<Receiver<PauseCmd>>,
-    foreign_hook_warned: AtomicBool,
+    pub foreign_hook_warned: AtomicBool,
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
@@ -96,10 +101,12 @@ pub fn init(
         addr: Mutex::new((host.to_owned(), port)),
         main_l: AtomicPtr::new(ptr::null_mut()),
         active: AtomicBool::new(false),
+        ever_hooked: AtomicBool::new(false),
         broken: AtomicBool::new(false),
         self_checked: AtomicBool::new(false),
         pause_requested: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        resuming: AtomicBool::new(false),
         hook_dirty: AtomicBool::new(false),
         step_active: AtomicBool::new(false),
         step: Mutex::new(None),
@@ -148,8 +155,9 @@ impl Session {
         self.step_active.store(active, Release);
     }
 
-    /// Hook mask the Lua side should currently have.
-    pub fn desired_mask(&self) -> c_int {
+    /// Base hook mask when debugging is active (`CALL | RET`); `LINE` is added adaptively per frame.
+    /// Returns `0` when idle (no IDE, no breakpoints, no step, no pause), keeping overhead at zero.
+    pub fn base_mask(&self) -> c_int {
         if self.broken.load(Relaxed) || !self.active.load(Acquire) {
             return 0;
         }
@@ -157,37 +165,18 @@ impl Session {
             || self.pause_requested.load(Acquire)
             || self.step_active.load(Acquire)
         {
-            LUA_MASKLINE
+            LUA_MASKCALL | LUA_MASKRET
         } else {
             0
         }
     }
 
-    /// Installs / removes our hook on `l` to match [`desired_mask`]. Lua thread only.
+    /// Installs / removes our hook on `l` using adaptive per-frame `LINE` selection. Lua thread only.
     ///
     /// # Safety
     /// `l` must be a live `lua_State` owned by the calling thread.
     pub unsafe fn sync_hook(&self, l: *mut lua_State) {
-        if l.is_null() {
-            return;
-        }
-        let api = &self.api;
-        let desired = self.desired_mask();
-        let current = (api.lua_gethook)(l);
-        let ours = hook::is_ours(current);
-        if current.is_some() && !ours {
-            if desired != 0 && !self.foreign_hook_warned.swap(true, AcqRel) {
-                logging::warn("another Lua hook is installed (xLua profiler?); luadbg will not override it");
-            }
-            return;
-        }
-        if desired == 0 {
-            if ours {
-                (api.lua_sethook)(l, None, 0, 0);
-            }
-        } else if !ours || (api.lua_gethookmask)(l) != desired {
-            (api.lua_sethook)(l, Some(hook::hook), desired, 0);
-        }
+        hook::sync_thread(self, l);
     }
 
     /// Attaches the `lua_State` of a new Play session. Lua thread only.
@@ -199,6 +188,7 @@ impl Session {
         if !old.is_null() && old != l {
             logging::info("re-attached to a new lua_State (new Play session)");
         }
+        coroutine::install(&self.api, l);
         self.bp_gen.fetch_add(1, AcqRel); // drop per-source caches of the old state
         self.sync_hook(l);
     }
@@ -306,6 +296,15 @@ impl Session {
             cmd::INIT_REQ => {
                 let req: proto::InitReq = serde_json::from_str(json).unwrap_or_default();
                 self.update_bps(|b| b.set_exts(req.ext));
+                self.send_frame(
+                    cmd::INIT_RSP,
+                    &proto::InitRsp {
+                        cmd: cmd::INIT_RSP,
+                        version: crate::VERSION.to_owned(),
+                        luaVersion: "5.4".to_owned(),
+                        engine: self.origin.clone(),
+                    },
+                );
                 logging::info(&format!(
                     "luadbg {} attached (Lua API from {})",
                     crate::VERSION,
@@ -335,11 +334,14 @@ impl Session {
                 if action == DebugAction::Stop {
                     self.reset_debug_state();
                 }
-                if self.paused.load(Acquire) {
+                if action == DebugAction::Break {
+                    if !self.paused.load(Acquire) || self.resuming.load(Acquire) {
+                        self.pause_requested.store(true, Release);
+                        self.hook_dirty.store(true, Release);
+                    }
+                } else if self.paused.load(Acquire) {
+                    self.resuming.store(true, Release);
                     self.send_cmd(PauseCmd::Action(action));
-                } else if action == DebugAction::Break {
-                    self.pause_requested.store(true, Release);
-                    self.hook_dirty.store(true, Release);
                 }
             }
             cmd::EVAL_REQ => {

@@ -74,6 +74,12 @@ open class Message(cmdName: MessageCMD) : IMessage {
 
 class InitMessage(val emmyHelper: String, val ext: Array<String>) : Message(MessageCMD.InitReq)
 
+class InitRsp(
+        val version: String? = null,
+        val luaVersion: String? = null,
+        val engine: String? = null
+)
+
 enum class DebugAction {
     Break,
     Continue,
@@ -133,7 +139,8 @@ class Stack(
         val functionName: String,
         val level: Int,
         val localVariables: List<VariableValue>,
-        val upvalueVariables: List<VariableValue>
+        val upvalueVariables: List<VariableValue>,
+        val resolvedFile: String? = null
 )
 
 class BreakNotify(val stacks: List<Stack>)

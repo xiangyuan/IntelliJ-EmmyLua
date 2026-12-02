@@ -13,6 +13,8 @@
 
 pub mod api;
 pub mod breakpoints;
+mod coroutine;
+mod eval;
 mod hook;
 mod logging;
 pub mod proto;
