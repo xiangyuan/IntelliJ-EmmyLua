@@ -2,6 +2,8 @@
     <extensions defaultExtensionNs="com.intellij">
         <platform.lsp.integrationProvider
                 implementation="com.tang.intellij.lua.lsp.EmmyLuaLspIntegrationProvider"/>
+        <searcher forClass="com.intellij.find.usages.api.UsageSearchParameters"
+                  implementationClass="com.tang.intellij.lua.lsp.LuaLspCodeLensUsageSearcher"/>
         <applicationService
                 serviceInterface="com.tang.intellij.lua.lsp.LuaLspLifecycleBridge"
                 serviceImplementation="com.tang.intellij.lua.lsp.EmmyLuaLspBridgeImpl"

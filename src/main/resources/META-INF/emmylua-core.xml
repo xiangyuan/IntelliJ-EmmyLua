@@ -156,7 +156,8 @@
         <applicationService serviceImplementation="com.tang.intellij.lua.project.LuaSettings"/>
         <applicationService serviceImplementation="com.tang.intellij.lua.lsp.LuaLspSettings"/>
         <applicationService serviceInterface="com.tang.intellij.lua.lsp.LuaLspLifecycleBridge"
-                            serviceImplementation="com.tang.intellij.lua.lsp.LegacyFallbackLspBridge"/>
+                            serviceImplementation="com.tang.intellij.lua.lsp.LegacyFallbackLspBridge"
+                            open="true"/>
         <postStartupActivity implementation="com.tang.intellij.lua.lsp.LuaWorkspaceStartupActivity"/>
         <notificationGroup id="EmmyLua.LSP" displayType="BALLOON"/>
         <applicationConfigurable groupId="language"

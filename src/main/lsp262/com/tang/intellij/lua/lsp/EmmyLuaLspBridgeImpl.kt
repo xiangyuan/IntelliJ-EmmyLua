@@ -9,7 +9,10 @@ import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.LspServerState
 import org.eclipse.lsp4j.DefinitionParams
 import org.eclipse.lsp4j.Position
+import org.eclipse.lsp4j.ReferenceContext
+import org.eclipse.lsp4j.ReferenceParams
 import java.net.URI
+import java.nio.file.Paths
 
 class EmmyLuaLspBridgeImpl : LuaLspLifecycleBridge {
     private val log = Logger.getInstance(EmmyLuaLspBridgeImpl::class.java)
@@ -94,13 +97,66 @@ class EmmyLuaLspBridgeImpl : LuaLspLifecycleBridge {
         return results
     }
 
+    override fun findReferencesViaLsp(
+        project: Project,
+        file: VirtualFile,
+        zeroBasedLine: Int,
+        zeroBasedCharacter: Int,
+        includeDeclaration: Boolean
+    ): List<LspReferenceLocation> {
+        if (project.isDisposed) return emptyList()
+        val clients = LspClientManager.getInstance(project)
+            .getClients(EmmyLuaLspIntegrationProvider::class.java)
+            .filter { it.state == LspServerState.Running }
+        if (clients.isEmpty()) return emptyList()
+
+        val seen = LinkedHashSet<String>()
+        val results = mutableListOf<LspReferenceLocation>()
+        for (client in clients) {
+            try {
+                val docId = client.getDocumentIdentifier(file)
+                val params = ReferenceParams(
+                    docId,
+                    Position(zeroBasedLine, zeroBasedCharacter),
+                    ReferenceContext(includeDeclaration)
+                )
+                val locations = client.sendRequestSync(15_000) { server ->
+                    server.textDocumentService.references(params)
+                } ?: continue
+
+                for (loc in locations) {
+                    val vf = resolveUriToVirtualFile(client, loc.uri) ?: continue
+                    val start = loc.range?.start ?: Position(0, 0)
+                    val end = loc.range?.end ?: start
+                    val key = "${vf.path}:${start.line}:${start.character}:${end.line}:${end.character}"
+                    if (seen.add(key)) {
+                        results.add(
+                            LspReferenceLocation(
+                                file = vf,
+                                startLine = start.line,
+                                startCharacter = start.character,
+                                endLine = end.line,
+                                endCharacter = end.character
+                            )
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                log.debug("LSP references request failed for ${file.path}:$zeroBasedLine:$zeroBasedCharacter", t)
+            }
+        }
+        return results
+    }
+
     private fun resolveUriToVirtualFile(client: LspClient, uri: String?): VirtualFile? {
         if (uri.isNullOrBlank()) return null
         client.descriptor.findFileByUri(uri)?.let { return it }
         return try {
             val parsed = URI(uri)
-            if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
-                LocalFileSystem.getInstance().findFileByPath(parsed.path)
+            if (parsed.scheme == "file") {
+                val nioPath = Paths.get(parsed)
+                LocalFileSystem.getInstance().findFileByNioFile(nioPath)
+                    ?: LocalFileSystem.getInstance().refreshAndFindFileByNioFile(nioPath)
             } else {
                 null
             }

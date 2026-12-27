@@ -3,18 +3,25 @@ package com.tang.intellij.lua.lsp
 import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.api.customization.LspCodeActionsSupport
+import com.intellij.platform.lsp.api.customization.LspCodeLensSupport
+import com.intellij.platform.lsp.api.customization.LspCommandsSupport
 import com.intellij.platform.lsp.api.customization.LspCompletionSupport
 import com.intellij.platform.lsp.api.customization.LspCustomization
 import com.intellij.platform.lsp.api.customization.LspDiagnosticsSupport
+import com.intellij.platform.lsp.api.customization.LspFindReferencesCustomizer
+import com.intellij.platform.lsp.api.customization.LspFindReferencesDisabled
 import com.intellij.platform.lsp.api.customization.LspFormattingSupport
 import com.intellij.platform.lsp.api.customization.LspInlayHintSupport
 import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
 import com.intellij.psi.PsiFile
 import com.tang.intellij.lua.highlighting.LuaHighlightingData
 import com.tang.intellij.lua.lang.LuaIcons
+import org.eclipse.lsp4j.Command
 import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.CompletionItemKind
+import java.awt.event.MouseEvent
 import javax.swing.Icon
 
 class EmmyLuaLspCustomization(private val project: Project) : LspCustomization() {
@@ -109,6 +116,41 @@ class EmmyLuaLspCustomization(private val project: Project) : LspCustomization()
         override val quickFixesSupport: Boolean = true
         override val intentionActionsSupport: Boolean = true
     }
+
+    override val codeLensCustomizer = object : LspCodeLensSupport() {
+        override fun shouldAskServerForCodeLenses(file: VirtualFile): Boolean {
+            return LuaAnalysisEngineMode.isLspActive(project) &&
+                LuaAnalysisEngineMode.isLuaVirtualFile(file)
+        }
+
+        override fun codeLensClicked(
+            lspClient: LspClient,
+            contextFile: VirtualFile,
+            command: Command,
+            mouseEvent: MouseEvent?
+        ) {
+            if (LuaLspCodeLensShowReferencesHelper.isShowReferencesCommand(command)) {
+                LuaLspCodeLensShowReferencesHelper.showReferences(lspClient, contextFile, command, mouseEvent)
+                return
+            }
+            super.codeLensClicked(lspClient, contextFile, command, mouseEvent)
+        }
+    }
+
+    override val commandsCustomizer = object : LspCommandsSupport() {
+        override fun executeCommand(lspClient: LspClient, contextFile: VirtualFile, command: Command) {
+            if (LuaLspCodeLensShowReferencesHelper.isShowReferencesCommand(command)) {
+                LuaLspCodeLensShowReferencesHelper.showReferences(lspClient, contextFile, command, null)
+                return
+            }
+            super.executeCommand(lspClient, contextFile, command)
+        }
+    }
+
+    // Find Usages / Show Usages / Cmd+Click on declarations are routed through our unified
+    // LSP-backed LuaFindUsagesHandlerFactory so there is never a duplicate target chooser
+    // and declaration clicks in PsiTargetVariant work seamlessly.
+    override val findReferencesCustomizer: LspFindReferencesCustomizer = LspFindReferencesDisabled
 
     override val formattingCustomizer = object : LspFormattingSupport() {
         override fun shouldFormatThisFileExclusivelyByServer(

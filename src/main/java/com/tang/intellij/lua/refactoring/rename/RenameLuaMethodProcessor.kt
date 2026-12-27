@@ -32,6 +32,9 @@ import com.tang.intellij.lua.psi.search.LuaOverridingMethodsSearch
  */
 class RenameLuaMethodProcessor : RenamePsiElementProcessor() {
     override fun canProcessElement(psiElement: PsiElement): Boolean {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement)) {
+            return false
+        }
         return psiElement is LuaClassMethod
     }
 

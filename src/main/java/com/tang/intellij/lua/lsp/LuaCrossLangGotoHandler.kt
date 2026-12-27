@@ -105,30 +105,36 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
                 var allSelfDefinition = true
 
                 for (target in lspTargets) {
-                    val isSelf = target.file == vFile && target.zeroBasedLine == line
-                    if (!isSelf) {
-                        allSelfDefinition = false
-                    }
-
                     if (sourceIndex.isGeneratedStubFile(target.file)) {
                         val realLoc = sourceIndex.extractEmmySourceMarker(target.file, target.zeroBasedLine)
                         val realElem = realLoc?.let { sourceIndex.resolveToPsiElement(it) }
                         if (realElem != null) {
-                            resolvedElements.add(liftToNavigableDeclaration(realElem))
+                            val realFile = realElem.containingFile?.virtualFile
+                            val realZeroLine = (realLoc.line - 1).coerceAtLeast(0)
+                            val redirectsToSelf = realFile == vFile && realZeroLine == line
+                            if (!redirectsToSelf) {
+                                allSelfDefinition = false
+                                resolvedElements.add(liftToNavigableDeclaration(realElem))
+                            }
                         } else {
                             // DLL-only Unity type (e.g. CS.UnityEngine.GameObject) -> open generated stub API
+                            allSelfDefinition = false
                             sourceIndex.resolveVirtualFilePosition(
                                 target.file,
                                 target.zeroBasedLine,
                                 target.zeroBasedCharacter
                             )?.let { resolvedElements.add(liftToNavigableDeclaration(it)) }
                         }
-                    } else if (!isSelf) {
-                        sourceIndex.resolveVirtualFilePosition(
-                            target.file,
-                            target.zeroBasedLine,
-                            target.zeroBasedCharacter
-                        )?.let { resolvedElements.add(liftToNavigableDeclaration(it)) }
+                    } else {
+                        val isSelf = target.file == vFile && target.zeroBasedLine == line
+                        if (!isSelf) {
+                            allSelfDefinition = false
+                            sourceIndex.resolveVirtualFilePosition(
+                                target.file,
+                                target.zeroBasedLine,
+                                target.zeroBasedCharacter
+                            )?.let { resolvedElements.add(liftToNavigableDeclaration(it)) }
+                        }
                     }
                 }
 

@@ -10,6 +10,14 @@ data class LspTargetLocation(
     val zeroBasedCharacter: Int = 0
 )
 
+data class LspReferenceLocation(
+    val file: VirtualFile,
+    val startLine: Int,
+    val startCharacter: Int,
+    val endLine: Int,
+    val endCharacter: Int
+)
+
 /**
  * Decouples the core plugin from IntelliJ Platform 2026.2+ `com.intellij.modules.lsp` classes
  * so the plugin cleanly degrades to the legacy PSI engine on older/non-LSP builds.
@@ -26,6 +34,14 @@ interface LuaLspLifecycleBridge {
         zeroBasedLine: Int,
         zeroBasedCharacter: Int
     ): List<LspTargetLocation> = emptyList()
+
+    fun findReferencesViaLsp(
+        project: Project,
+        file: VirtualFile,
+        zeroBasedLine: Int,
+        zeroBasedCharacter: Int,
+        includeDeclaration: Boolean = false
+    ): List<LspReferenceLocation> = emptyList()
 
     companion object {
         private val fallback = LegacyFallbackLspBridge()

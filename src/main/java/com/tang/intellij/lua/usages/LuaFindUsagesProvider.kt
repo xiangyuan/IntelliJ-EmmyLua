@@ -22,10 +22,12 @@ import com.intellij.lang.findUsages.FindUsagesProvider
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiNamedElement
 import com.intellij.psi.tree.TokenSet
+import com.tang.intellij.lua.comment.psi.LuaDocClassNameRef
 import com.tang.intellij.lua.comment.psi.LuaDocTagClass
 import com.tang.intellij.lua.comment.psi.LuaDocTagField
 import com.tang.intellij.lua.lang.LuaParserDefinition
 import com.tang.intellij.lua.lexer.LuaLexerAdapter
+import com.tang.intellij.lua.lsp.LuaAnalysisEngineMode
 import com.tang.intellij.lua.psi.*
 
 /**
@@ -41,7 +43,11 @@ class LuaFindUsagesProvider : FindUsagesProvider {
     }
 
     override fun canFindUsagesFor(psiElement: PsiElement): Boolean {
-        return psiElement is PsiNamedElement
+        if (psiElement is PsiNamedElement) return true
+        if (LuaAnalysisEngineMode.isLspActive(psiElement) && psiElement is LuaDocClassNameRef) {
+            return true
+        }
+        return false
     }
 
     override fun getHelpId(psiElement: PsiElement): String? {

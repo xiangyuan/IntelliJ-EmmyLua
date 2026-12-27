@@ -20,14 +20,25 @@ import com.intellij.find.findUsages.FindUsagesHandler
 import com.intellij.find.findUsages.FindUsagesHandlerFactory
 import com.intellij.find.findUsages.FindUsagesOptions
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiManager
+import com.intellij.psi.PsiNameIdentifierOwner
+import com.intellij.psi.PsiNamedElement
 import com.intellij.psi.PsiReference
 import com.intellij.psi.search.SearchScope
 import com.intellij.psi.search.searches.ReferencesSearch
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.MergeQuery
 import com.intellij.util.Processor
-import com.tang.intellij.lua.psi.LuaClassMethod
+import com.tang.intellij.lua.comment.psi.LuaDocClassNameRef
+import com.tang.intellij.lua.comment.psi.LuaDocTagClass
+import com.tang.intellij.lua.comment.psi.LuaDocTagField
+import com.tang.intellij.lua.lsp.LuaAnalysisEngineMode
+import com.tang.intellij.lua.lsp.LuaLspLifecycleBridge
+import com.tang.intellij.lua.psi.*
 import com.tang.intellij.lua.psi.search.LuaOverridenMethodsSearch
 import com.tang.intellij.lua.psi.search.LuaOverridingMethodsSearch
 import com.tang.intellij.lua.reference.LuaOverridingMethodReference
@@ -36,13 +47,111 @@ import com.tang.intellij.lua.ty.ITyClass
 
 class LuaFindUsagesHandlerFactory : FindUsagesHandlerFactory() {
     override fun createFindUsagesHandler(element: PsiElement, forHighlightUsages: Boolean): FindUsagesHandler? {
+        if (LuaAnalysisEngineMode.isLspActive(element)) {
+            if (isLspUsageTarget(element)) {
+                return LuaLspFindUsagesHandler(element)
+            }
+            return null
+        }
         if (element is LuaClassMethod)
             return FindMethodUsagesHandler(element)
         return null
     }
 
     override fun canFindUsages(element: PsiElement): Boolean {
+        if (LuaAnalysisEngineMode.isLspActive(element)) {
+            return isLspUsageTarget(element)
+        }
         return element is LuaClassMethod
+    }
+
+    private fun isLspUsageTarget(element: PsiElement): Boolean {
+        if (element !is PsiNamedElement && element !is LuaDocClassNameRef) return false
+        val vFile = element.containingFile?.virtualFile ?: return false
+        return LuaAnalysisEngineMode.isLuaVirtualFile(vFile)
+    }
+}
+
+/**
+ * Rust LSP-backed Find Usages handler covering Alt+F7, Cmd+Opt+F7 (Show Usages), and
+ * Cmd+Click/Cmd+B on Lua declarations.
+ */
+private class LuaLspFindUsagesHandler(element: PsiElement) : FindUsagesHandler(element) {
+    override fun getPrimaryElements(): Array<PsiElement> = arrayOf(psiElement)
+
+    override fun findReferencesToHighlight(target: PsiElement, searchScope: SearchScope): MutableCollection<PsiReference> {
+        return mutableListOf()
+    }
+
+    override fun processElementUsages(
+        element: PsiElement,
+        processor: Processor<in UsageInfo>,
+        options: FindUsagesOptions
+    ): Boolean {
+        val targetInfo = ReadAction.compute<Triple<com.intellij.openapi.vfs.VirtualFile, Int, Int>?, RuntimeException> {
+            if (!element.isValid) return@compute null
+            val vFile = element.containingFile?.virtualFile ?: return@compute null
+            val doc = FileDocumentManager.getInstance().getDocument(vFile) ?: return@compute null
+            val anchor = (element as? PsiNameIdentifierOwner)?.nameIdentifier ?: element
+            val offset = anchor.textRange?.startOffset?.coerceIn(0, doc.textLength) ?: return@compute null
+            val line = doc.getLineNumber(offset)
+            val col = offset - doc.getLineStartOffset(line)
+            Triple(vFile, line, col)
+        } ?: return true
+
+        val (vFile, line, col) = targetInfo
+        val isDeclaration = element is LuaClassMethodDef ||
+            element is LuaFuncDef ||
+            element is LuaLocalFuncDef ||
+            element is LuaNameDef ||
+            element is LuaParamNameDef ||
+            element is LuaTableField ||
+            element is LuaDocTagClass ||
+            element is LuaDocTagField
+
+        val refs = LuaLspLifecycleBridge.instance.findReferencesViaLsp(
+            project = project,
+            file = vFile,
+            zeroBasedLine = line,
+            zeroBasedCharacter = col,
+            includeDeclaration = !isDeclaration
+        )
+        if (refs.isEmpty()) return true
+
+        return ReadAction.compute<Boolean, RuntimeException> {
+            val psiManager = PsiManager.getInstance(project)
+            val docManager = FileDocumentManager.getInstance()
+            for (loc in refs) {
+                if (!loc.file.isValid) continue
+                if (isDeclaration && loc.file == vFile && loc.startLine == line && loc.startCharacter == col) {
+                    continue
+                }
+                val psiFile = psiManager.findFile(loc.file) ?: continue
+                val doc = docManager.getDocument(loc.file) ?: continue
+                if (doc.lineCount <= 0) continue
+
+                val startLine = loc.startLine.coerceIn(0, doc.lineCount - 1)
+                val endLine = loc.endLine.coerceIn(startLine, doc.lineCount - 1)
+                val startLineStart = doc.getLineStartOffset(startLine)
+                val startLineEnd = doc.getLineEndOffset(startLine)
+                val startOffset = (startLineStart + loc.startCharacter.coerceAtLeast(0))
+                    .coerceIn(startLineStart, startLineEnd)
+
+                val endLineStart = doc.getLineStartOffset(endLine)
+                val endLineEnd = doc.getLineEndOffset(endLine)
+                var endOffset = (endLineStart + loc.endCharacter.coerceAtLeast(0))
+                    .coerceIn(endLineStart, endLineEnd)
+                if (endOffset <= startOffset) {
+                    endOffset = (startOffset + 1).coerceAtMost(doc.textLength)
+                }
+                if (startOffset > endOffset || startOffset < 0 || endOffset > doc.textLength) continue
+
+                if (!processor.process(UsageInfo(psiFile, TextRange(startOffset, endOffset), false))) {
+                    return@compute false
+                }
+            }
+            true
+        }
     }
 }
 

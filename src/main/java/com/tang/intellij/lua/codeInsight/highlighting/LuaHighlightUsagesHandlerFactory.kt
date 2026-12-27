@@ -72,7 +72,9 @@ class LuaHighlightUsagesHandlerFactory : HighlightUsagesHandlerFactoryBase() {
                         override fun getTargets() = arrayListOf(psiElement)
                     }
                 }
-                else if (parent is LuaNameExpr || parent is LuaIndexExpr) {
+                else if ((parent is LuaNameExpr || parent is LuaIndexExpr) &&
+                    !com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiFile.project)
+                ) {
                     return ReferenceHighlightHandler(editor, psiFile, parent)
                 }
             }

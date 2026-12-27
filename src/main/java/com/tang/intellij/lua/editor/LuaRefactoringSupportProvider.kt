@@ -25,6 +25,9 @@ import com.intellij.psi.PsiElement
  */
 class LuaRefactoringSupportProvider : RefactoringSupportProvider() {
     override fun isMemberInplaceRenameAvailable(element: PsiElement, context: PsiElement?): Boolean {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(element)) {
+            return false
+        }
         return true
     }
 }
