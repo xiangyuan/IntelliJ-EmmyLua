@@ -43,6 +43,9 @@ class LanguageLevelInspection : LocalInspectionTool() {
     }
 
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaVisitor() {
             override fun visitBinaryOp(o: LuaBinaryOp) {
                 if (o.languageLevel < LuaLanguageLevel.LUA52 && LuaParserDefinition.LUA52_BIN_OP_SET.contains(o.node.firstChildNode.elementType)) {

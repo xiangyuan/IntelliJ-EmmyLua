@@ -43,6 +43,9 @@ class LuaDocumentationProvider : AbstractDocumentationProvider(), DocumentationP
     }
 
     override fun getQuickNavigateInfo(element: PsiElement?, originalElement: PsiElement?): String? {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(element ?: originalElement)) {
+            return null
+        }
         if (element != null) {
             when (element) {
                 is LuaTypeGuessable -> {
@@ -68,6 +71,9 @@ class LuaDocumentationProvider : AbstractDocumentationProvider(), DocumentationP
     }
 
     override fun generateDoc(element: PsiElement, originalElement: PsiElement?): String? {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(element)) {
+            return null
+        }
         val sb = StringBuilder()
         val tyRenderer = renderer
         when (element) {

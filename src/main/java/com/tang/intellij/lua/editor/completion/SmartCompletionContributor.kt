@@ -32,6 +32,9 @@ class SmartCompletionContributor : CompletionContributor() {
     init {
         extend(CompletionType.BASIC, EXPR, object : CompletionProvider<CompletionParameters>() {
             override fun addCompletions(completionParameters: CompletionParameters, processingContext: ProcessingContext, completionResultSet: CompletionResultSet) {
+                if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(completionParameters.position.project)) {
+                    return
+                }
                 val id = completionParameters.position
                 val expr = PsiTreeUtil.getParentOfType(id, LuaNameExpr::class.java) ?: return
                 val ty = expr.shouldBe(SearchContext.get(expr.project))

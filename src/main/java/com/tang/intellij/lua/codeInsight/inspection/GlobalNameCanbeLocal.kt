@@ -29,6 +29,9 @@ import com.tang.intellij.lua.search.SearchContext
 
 class GlobalNameCanbeLocal : LocalInspectionTool() {
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaVisitor() {
             override fun visitNameExpr(o: LuaNameExpr) {
                 val stat = o.assignStat

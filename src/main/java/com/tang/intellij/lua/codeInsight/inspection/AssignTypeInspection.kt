@@ -28,6 +28,7 @@ import com.tang.intellij.lua.ty.TyClass
 
 class AssignTypeInspection : StrictInspection() {
     override fun buildVisitor(myHolder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor =
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myHolder.project)) PsiElementVisitor.EMPTY_VISITOR else
             object : LuaVisitor() {
                 override fun visitAssignStat(o: LuaAssignStat) {
                     super.visitAssignStat(o)

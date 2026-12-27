@@ -46,6 +46,9 @@ class LuaDocParamNameReference(element: LuaDocParamNameRef) : PsiReferenceBase<L
     }
 
     override fun resolve(): PsiElement? {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myElement.project)) {
+            return null
+        }
         val owner = LuaCommentUtil.findOwner(myElement)
 
         if (owner != null) {

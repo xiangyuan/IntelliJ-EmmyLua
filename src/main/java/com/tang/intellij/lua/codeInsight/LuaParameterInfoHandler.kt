@@ -34,6 +34,9 @@ data class ParameterInfoType(val sig: IFunSignature, val isColonStyle: Boolean)
  */
 class LuaParameterInfoHandler : ParameterInfoHandler<LuaArgs, ParameterInfoType> {
     override fun findElementForParameterInfo(context: CreateParameterInfoContext): LuaArgs? {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(context.project)) {
+            return null
+        }
         val file = context.file
         val luaArgs = PsiTreeUtil.findElementOfClassAtOffset(file, context.offset, LuaArgs::class.java, false)
         if (luaArgs != null) {

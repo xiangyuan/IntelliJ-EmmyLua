@@ -27,6 +27,9 @@ class LuaCallHierarchyProvider : HierarchyProvider {
     override fun getTarget(dataContext: DataContext): PsiElement? {
         val editor = dataContext.getData(CommonDataKeys.EDITOR) ?: return null
         val psiFile = dataContext.getData(CommonDataKeys.PSI_FILE) ?: return null
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiFile.project)) {
+            return null
+        }
         val element = psiFile.findElementAt(editor.caretModel.offset)
         return LuaCallHierarchyUtil.getValidParentElement(element)
     }

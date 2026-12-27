@@ -21,6 +21,7 @@ import com.intellij.codeInspection.ProblemHighlightType
 import com.intellij.codeInspection.ProblemsHolder
 import com.intellij.psi.PsiComment
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiElementVisitor
 import com.tang.intellij.lua.comment.psi.LuaDocTagClass
 import com.tang.intellij.lua.comment.psi.LuaDocClassNameRef
 import com.tang.intellij.lua.comment.psi.LuaDocPsiElement
@@ -32,7 +33,11 @@ import com.tang.intellij.lua.psi.LuaNameExpr
 import com.tang.intellij.lua.psi.LuaVisitor
 
 class LuaDeprecationInspection : LocalInspectionTool() {
-    override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean) = object : LuaVisitor() {
+    override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
+        return object : LuaVisitor() {
         override fun visitIndexExpr(o: LuaIndexExpr) {
             super.visitIndexExpr(o)
             val id = o.id ?: return
@@ -72,6 +77,7 @@ class LuaDeprecationInspection : LocalInspectionTool() {
                     }
                 })
             }
+        }
         }
     }
 }

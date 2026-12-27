@@ -34,4 +34,8 @@ jflex*.jar
 *.iobj
 *.ipdb
 
+.DS_Store
+.kotlin/
 .intellijPlatform
+src/main/resources/luals/
+src/main/resources/unity/

@@ -29,6 +29,7 @@ import com.tang.intellij.lua.ty.TyTuple
 
 class ReturnTypeInspection : StrictInspection() {
     override fun buildVisitor(myHolder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor =
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myHolder.project)) PsiElementVisitor.EMPTY_VISITOR else
             object : LuaVisitor() {
                 override fun visitReturnStat(o: LuaReturnStat) {
                     super.visitReturnStat(o)

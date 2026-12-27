@@ -44,6 +44,9 @@ class LuaAnnotator : Annotator {
     }
 
     override fun annotate(psiElement: PsiElement, annotationHolder: AnnotationHolder) {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+            return
+        }
         myHolder = annotationHolder
         if (psiElement is LuaDocPsiElement) {
             psiElement.accept(docVisitor)

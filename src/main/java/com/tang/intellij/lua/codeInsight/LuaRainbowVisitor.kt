@@ -61,5 +61,6 @@ class LuaRainbowVisitor : RainbowVisitor() {
         }
     }
 
-    override fun suitableForFile(p0: PsiFile): Boolean = p0 is LuaPsiFile
+    override fun suitableForFile(p0: PsiFile): Boolean =
+        p0 is LuaPsiFile && !com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(p0.project)
 }

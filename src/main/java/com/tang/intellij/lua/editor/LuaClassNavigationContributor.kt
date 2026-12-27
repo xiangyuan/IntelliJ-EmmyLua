@@ -34,11 +34,17 @@ class LuaClassNavigationContributor : GotoClassContributor {
     }
 
     override fun getNames(project: Project, b: Boolean): Array<String> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return emptyArray()
+        }
         val allClasses = LuaClassIndex.instance.getAllKeys(project)
         return allClasses.toTypedArray()
     }
 
     override fun getItemsByName(s: String, s1: String, project: Project, b: Boolean): Array<NavigationItem> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return emptyArray()
+        }
         val classDef = LuaClassIndex.find(s, SearchContext.get(project))
         return if (classDef == null)
             emptyArray()

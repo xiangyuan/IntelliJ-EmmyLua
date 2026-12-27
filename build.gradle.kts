@@ -40,7 +40,8 @@ data class BuildData(
     // https://github.com/JetBrains/gradle-intellij-plugin/issues/403#issuecomment-542890849
     val instrumentCodeCompilerVersion: String = ideaSDKVersion,
     val jdkVersion: Int = 21,
-    val explicitXDebuggerModules: Boolean = false
+    val explicitXDebuggerModules: Boolean = false,
+    val supportsNativeLsp: Boolean = false
 )
 
 val buildDataList = listOf(
@@ -53,7 +54,8 @@ val buildDataList = listOf(
         targetCompatibilityLevel = JavaVersion.VERSION_21,
         jvmTarget = "21",
         jdkVersion = 25,
-        explicitXDebuggerModules = true
+        explicitXDebuggerModules = true,
+        supportsNativeLsp = true
     ),
     BuildData(
         ideaSDKShortVersion = "2026.2",
@@ -63,7 +65,8 @@ val buildDataList = listOf(
         bunch = "212",
         targetCompatibilityLevel = JavaVersion.VERSION_21,
         jvmTarget = "21",
-        jdkVersion = 25
+        jdkVersion = 25,
+        supportsNativeLsp = true
     ),
     BuildData(
         ideaSDKShortVersion = "2026.1",
@@ -72,7 +75,8 @@ val buildDataList = listOf(
         untilBuild = "261.*",
         bunch = "212",
         targetCompatibilityLevel = JavaVersion.VERSION_21,
-        jvmTarget = "21"
+        jvmTarget = "21",
+        supportsNativeLsp = false
     )
 )
 
@@ -191,6 +195,9 @@ project(":") {
         intellijPlatform {
             intellijIdea(buildVersionData.ideaSDKShortVersion)
             bundledModule("intellij.spellchecker")
+            if (buildVersionData.supportsNativeLsp) {
+                bundledModule("intellij.platform.lsp")
+            }
             if (buildVersionData.explicitXDebuggerModules) {
                 bundledModule("intellij.platform.debugger")
                 bundledModule("intellij.platform.debugger.impl.shared")
@@ -200,9 +207,17 @@ project(":") {
 
     sourceSets {
         main {
-            java.srcDirs("gen", "src/main/compat")
+            if (buildVersionData.supportsNativeLsp) {
+                java.srcDirs("gen", "src/main/compat", "src/main/lsp262")
+            } else {
+                java.srcDirs("gen", "src/main/compat")
+            }
             resources.exclude("debugger/**")
             resources.exclude("std/**")
+            resources.exclude("luals/**")
+            if (!buildVersionData.supportsNativeLsp) {
+                resources.exclude("META-INF/emmylua-lsp.xml")
+            }
         }
     }
 
@@ -259,8 +274,13 @@ project(":") {
             }
         }
 
+        val syncUnityApiExporter by registering(Copy::class) {
+            from("native/luals/unity/LuaApiExporter.cs")
+            into("src/main/resources/unity")
+        }
+
         processResources {
-            dependsOn("installEmmyDebugger")
+            dependsOn("installEmmyDebugger", syncUnityApiExporter)
         }
 
         compileKotlin {
@@ -273,6 +293,19 @@ project(":") {
             dependsOn("installEmmyDebugger")
             sinceBuild.set(buildVersionData.sinceBuild)
             untilBuild.set(buildVersionData.untilBuild)
+            if (!buildVersionData.supportsNativeLsp) {
+                doLast {
+                    val xmlFile = outputFile.get().asFile
+                    if (xmlFile.exists()) {
+                        val cleaned = xmlFile.readText(Charsets.UTF_8)
+                            .replace(
+                                Regex("""\s*<depends[^>]*config-file="emmylua-lsp\.xml"[^>]*>.*?</depends>"""),
+                                ""
+                            )
+                        xmlFile.writeText(cleaned, Charsets.UTF_8)
+                    }
+                }
+            }
         }
 
         publishPlugin {
@@ -288,6 +321,12 @@ project(":") {
                 copy {
                     from("src/main/resources/debugger")
                     into("$destinationDir/${pluginName.get()}/debugger")
+                }
+                if (file("src/main/resources/luals").exists()) {
+                    copy {
+                        from("src/main/resources/luals")
+                        into("$destinationDir/${pluginName.get()}/luals")
+                    }
                 }
             }
         }

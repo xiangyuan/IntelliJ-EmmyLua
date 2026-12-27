@@ -1,0 +1,10 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <platform.lsp.integrationProvider
+                implementation="com.tang.intellij.lua.lsp.EmmyLuaLspIntegrationProvider"/>
+        <applicationService
+                serviceInterface="com.tang.intellij.lua.lsp.LuaLspLifecycleBridge"
+                serviceImplementation="com.tang.intellij.lua.lsp.EmmyLuaLspBridgeImpl"
+                overrides="true"/>
+    </extensions>
+</idea-plugin>

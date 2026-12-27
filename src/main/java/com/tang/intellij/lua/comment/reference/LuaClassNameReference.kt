@@ -47,6 +47,9 @@ class LuaClassNameReference(element: LuaDocClassNameRef) : PsiReferenceBase<LuaD
     }
 
     override fun resolve(): PsiElement? {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myElement.project)) {
+            return null
+        }
         val name = myElement.text
         // generic in docFunction
         val fn = PsiTreeUtil.getParentOfType(myElement, LuaDocFunctionTy::class.java)

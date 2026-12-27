@@ -30,6 +30,9 @@ class LuaSuppressManager : InspectionSuppressor {
     }
 
     override fun isSuppressedFor(element: PsiElement, toolId: String): Boolean {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(element)) {
+            return true
+        }
         val commentOwner = if (element is LuaCommentOwner) element else PsiTreeUtil.getParentOfType(element, LuaCommentOwner::class.java)
         val suppress = commentOwner?.comment?.findTag(LuaDocTagSuppress::class.java)
         if (suppress != null) {

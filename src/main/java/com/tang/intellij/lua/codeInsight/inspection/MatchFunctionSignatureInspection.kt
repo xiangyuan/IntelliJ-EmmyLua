@@ -26,6 +26,7 @@ import com.tang.intellij.lua.ty.*
 class MatchFunctionSignatureInspection : StrictInspection() {
     data class ConcreteTypeInfo(val param: LuaExpr, val ty: ITy)
     override fun buildVisitor(myHolder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor =
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myHolder.project)) PsiElementVisitor.EMPTY_VISITOR else
             object : LuaVisitor() {
                 override fun visitIndexExpr(o: LuaIndexExpr) {
                     super.visitIndexExpr(o)

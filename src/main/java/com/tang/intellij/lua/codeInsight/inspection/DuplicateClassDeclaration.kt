@@ -35,6 +35,9 @@ import com.tang.intellij.lua.search.SearchContext
  */
 class DuplicateClassDeclaration : LocalInspectionTool() {
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaDocVisitor() {
             override fun visitTagClass(o: LuaDocTagClass) {
                 val useScope = o.useScope as? GlobalSearchScope ?: return

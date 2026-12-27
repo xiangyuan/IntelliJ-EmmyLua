@@ -78,6 +78,9 @@ class LuaCompletionContributor : CompletionContributor() {
     }
 
     override fun fillCompletionVariants(parameters: CompletionParameters, result: CompletionResultSet) {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(parameters.position.project)) {
+            return
+        }
         val session = CompletionSession(parameters, result)
         parameters.editor.putUserData(CompletionSession.KEY, session)
         super.fillCompletionVariants(parameters, result)

@@ -28,6 +28,9 @@ import com.tang.intellij.lua.stubs.index.LuaShortNameIndex
  */
 class LuaSymbolNavigationContributor : ChooseByNameContributor {
     override fun getNames(project: Project, b: Boolean): Array<String> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return emptyArray()
+        }
         val nameSet = mutableSetOf<String>()
         LuaShortNameIndex.instance.processAllKeys(project) { s ->
             nameSet.add(s)
@@ -37,6 +40,9 @@ class LuaSymbolNavigationContributor : ChooseByNameContributor {
     }
 
     override fun getItemsByName(s: String, s1: String, project: Project, b: Boolean): Array<NavigationItem> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return emptyArray()
+        }
         val elements = LuaShortNameIndex.find(s, SearchContext.get(project))
         return elements.toTypedArray()
     }

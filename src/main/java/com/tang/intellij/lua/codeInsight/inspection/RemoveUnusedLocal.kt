@@ -38,6 +38,9 @@ import org.jetbrains.annotations.Nls
  */
 class RemoveUnusedLocal : LocalInspectionTool() {
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaVisitor() {
 
             override fun visitParamNameDef(o: LuaParamNameDef) {

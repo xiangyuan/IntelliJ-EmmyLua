@@ -46,6 +46,9 @@ class LuaDocSeeReference(see: LuaDocTagSee) :
     override fun getVariants(): Array<Any> = emptyArray()
 
     override fun multiResolve(incomplete: Boolean): Array<ResolveResult> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myElement.project)) {
+            return ResolveResult.EMPTY_ARRAY
+        }
         val list = mutableListOf<ResolveResult>()
         val type = myElement.classNameRef?.resolveType() as ITyClass
         LuaShortNamesManager.getInstance(myElement.project).processMembers(type.className, id.text, SearchContext.get(myElement.project), {

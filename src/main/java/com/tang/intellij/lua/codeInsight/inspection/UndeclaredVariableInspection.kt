@@ -26,6 +26,7 @@ import com.tang.intellij.lua.search.SearchContext
 
 class UndeclaredVariableInspection : StrictInspection() {
     override fun buildVisitor(myHolder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor =
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(myHolder.project)) PsiElementVisitor.EMPTY_VISITOR else
             object : LuaVisitor() {
                 override fun visitNameExpr(o: LuaNameExpr) {
                     super.visitNameExpr(o)

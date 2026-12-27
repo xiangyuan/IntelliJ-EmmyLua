@@ -156,6 +156,13 @@ class LuaDocCompletionContributor : CompletionContributor() {
         })
     }
 
+    override fun fillCompletionVariants(parameters: CompletionParameters, result: CompletionResultSet) {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(parameters.position.project)) {
+            return
+        }
+        super.fillCompletionVariants(parameters, result)
+    }
+
     companion object {
 
         // 在 @ 之后提示 param class type ...

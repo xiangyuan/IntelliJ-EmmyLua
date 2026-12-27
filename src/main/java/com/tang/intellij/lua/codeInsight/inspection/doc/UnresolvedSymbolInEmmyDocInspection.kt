@@ -24,6 +24,9 @@ import com.tang.intellij.lua.comment.psi.LuaDocVisitor
 
 class UnresolvedSymbolInEmmyDocInspection : LocalInspectionTool() {
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaDocVisitor() {
             override fun visitTagParam(o: LuaDocTagParam) {
                 o.paramNameRef?.let { paramNameRef ->

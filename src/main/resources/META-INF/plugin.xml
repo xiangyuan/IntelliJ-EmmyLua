@@ -127,4 +127,5 @@
     <idea-version since-build="231" until-build="232.*"/>
     <xi:include href="emmylua-core.xml" xpointer="xpointer(/idea-plugin/*)"/>
     <depends optional="true" config-file="emmylua-project.xml">com.intellij.java</depends>
+    <depends optional="true" config-file="emmylua-lsp.xml">com.intellij.modules.lsp</depends>
 </idea-plugin>

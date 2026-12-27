@@ -55,6 +55,9 @@ class LuaParameterHintsProvider : InlayParameterHintsProvider {
     }
 
     override fun getParameterHints(psi: PsiElement): List<InlayInfo> {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psi)) {
+            return emptyList()
+        }
         val list = ArrayList<InlayInfo>()
         if (psi is LuaCallExpr) {
             if (!ARGS_HINT.get())

@@ -195,6 +195,10 @@ class LuaLineMarkerProvider : AbstractLineMarkerProvider() {
     }
 
     override fun collectSlowLineMarkersExt(list: List<PsiElement>, collection: MutableCollection<in LineMarkerInfo<*>>) {
+        val first = list.firstOrNull() ?: return
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(first.project)) {
+            return
+        }
         for (element in list) {
             ProgressManager.checkCanceled()
             collectNavigationMarkers(element, collection)

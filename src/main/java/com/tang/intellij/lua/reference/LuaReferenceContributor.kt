@@ -37,6 +37,9 @@ class LuaReferenceContributor : PsiReferenceContributor() {
 
     internal inner class FuncReferenceProvider : PsiReferenceProvider() {
         override fun getReferencesByElement(psiElement: PsiElement, processingContext: ProcessingContext): Array<PsiReference> {
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+                return PsiReference.EMPTY_ARRAY
+            }
             if (psiElement is LuaFuncDef) {
                 val forwardDeclaration = psiElement.forwardDeclaration
                 if (forwardDeclaration != null) {
@@ -49,6 +52,9 @@ class LuaReferenceContributor : PsiReferenceContributor() {
 
     internal inner class GotoReferenceProvider : PsiReferenceProvider() {
         override fun getReferencesByElement(psiElement: PsiElement, processingContext: ProcessingContext): Array<PsiReference> {
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+                return PsiReference.EMPTY_ARRAY
+            }
             if (psiElement is LuaGotoStat && psiElement.id != null)
                 return arrayOf(GotoReference(psiElement))
             return PsiReference.EMPTY_ARRAY
@@ -58,6 +64,9 @@ class LuaReferenceContributor : PsiReferenceContributor() {
     internal inner class CallExprReferenceProvider : PsiReferenceProvider() {
 
         override fun getReferencesByElement(psiElement: PsiElement, processingContext: ProcessingContext): Array<PsiReference> {
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+                return PsiReference.EMPTY_ARRAY
+            }
             val expr = psiElement as LuaCallExpr
             val nameRef = expr.expr
             if (nameRef is LuaNameExpr) {
@@ -72,6 +81,9 @@ class LuaReferenceContributor : PsiReferenceContributor() {
     internal inner class IndexExprReferenceProvider : PsiReferenceProvider() {
 
         override fun getReferencesByElement(psiElement: PsiElement, processingContext: ProcessingContext): Array<PsiReference> {
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+                return PsiReference.EMPTY_ARRAY
+            }
             val indexExpr = psiElement as LuaIndexExpr
             val id = indexExpr.id
             if (id != null) {
@@ -86,6 +98,9 @@ class LuaReferenceContributor : PsiReferenceContributor() {
 
     internal inner class NameReferenceProvider : PsiReferenceProvider() {
         override fun getReferencesByElement(psiElement: PsiElement, processingContext: ProcessingContext): Array<PsiReference> {
+            if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(psiElement.project)) {
+                return PsiReference.EMPTY_ARRAY
+            }
             return arrayOf(LuaNameReference(psiElement as LuaNameExpr))
         }
     }

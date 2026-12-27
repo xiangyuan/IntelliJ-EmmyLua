@@ -70,6 +70,7 @@
         <renameInputValidator implementation="com.tang.intellij.lua.refactoring.rename.LuaDocClassRenameInputValidator"/>
 
         <!--navigate-->
+        <gotoDeclarationHandler implementation="com.tang.intellij.lua.lsp.LuaCrossLangGotoHandler" order="first"/>
         <gotoClassContributor implementation="com.tang.intellij.lua.editor.LuaClassNavigationContributor"/>
         <gotoSymbolContributor implementation="com.tang.intellij.lua.editor.LuaSymbolNavigationContributor"/>
         <breadcrumbsInfoProvider implementation="com.tang.intellij.lua.editor.LuaBreadcrumbsProvider"/>
@@ -153,6 +154,11 @@
 
         <!--lua settings-->
         <applicationService serviceImplementation="com.tang.intellij.lua.project.LuaSettings"/>
+        <applicationService serviceImplementation="com.tang.intellij.lua.lsp.LuaLspSettings"/>
+        <applicationService serviceInterface="com.tang.intellij.lua.lsp.LuaLspLifecycleBridge"
+                            serviceImplementation="com.tang.intellij.lua.lsp.LegacyFallbackLspBridge"/>
+        <postStartupActivity implementation="com.tang.intellij.lua.lsp.LuaWorkspaceStartupActivity"/>
+        <notificationGroup id="EmmyLua.LSP" displayType="BALLOON"/>
         <applicationConfigurable groupId="language"
                                  displayName="EmmyLua"
                                  id="preferences.Lua"
@@ -161,6 +167,10 @@
                           displayName="Emmy Completion"
                           id="preferences.Lua.Completion"/>-->
         </applicationConfigurable>
+        <applicationConfigurable parentId="preferences.Lua"
+                                 displayName="Rust Language Server"
+                                 id="preferences.Lua.Lsp"
+                                 instance="com.tang.intellij.lua.lsp.LuaLspSettingsConfigurable"/>
 
         <!--intentions-->
         <intentionAction>
@@ -349,6 +359,35 @@
                 id="lua.newTutorial">
             <add-to-group group-id="NewGroup" anchor="after" relative-to-action="lua.newFile"/>
         </action>
+
+        <group id="EmmyLua.ToolsMenu" text="EmmyLua" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="EmmyLua.ConfigureEmmyrcWizard"
+                    class="com.tang.intellij.lua.lsp.ConfigureEmmyrcWizardAction"
+                    text="Configure Workspace (.emmyrc.json Wizard)..."
+                    description="Detect Lua / Unity xLua workspace layout and generate .emmyrc.json"/>
+            <action id="EmmyLua.SyncWorkspaceMetadata"
+                    class="com.tang.intellij.lua.lsp.SyncLuaWorkspaceMetadataAction"
+                    text="Sync Offline Metadata (OOP, .NET DLL, Proto, Config, Prefab)"
+                    description="Scan Lua OOP, call-site/duck-typing, Unity .NET DLL/C#, .proto, configs, prefabs, and runtime snapshots into .emmy/generated"/>
+            <action id="EmmyLua.EditFrameworkRules"
+                    class="com.tang.intellij.lua.lsp.EditFrameworkRulesAction"
+                    text="Edit Framework String Rules (.emmy/rules.json)"
+                    description="Configure GetMgr/UIMgr/Event string-key rules, configDirs, and protoDirs"/>
+            <action id="EmmyLua.ImportRuntimeSnapshot"
+                    class="com.tang.intellij.lua.lsp.ImportRuntimeSnapshotAction"
+                    text="Import Team Runtime Snapshot..."
+                    description="Merge a CI or teammate runtime-snapshot.json into .emmy/runtime-snapshot.json"/>
+            <action id="EmmyLua.InstallUnityApiExporter"
+                    class="com.tang.intellij.lua.lsp.InstallUnityApiExporterAction"
+                    text="Install Unity Editor xLua API Exporter..."
+                    description="Copy LuaApiExporter.cs into Assets/Editor/EmmyLua/ for reflected Unity C# API stubs"/>
+            <separator/>
+            <action id="EmmyLua.RestartRustLsp"
+                    class="com.tang.intellij.lua.lsp.RestartLuaLspAction"
+                    text="Restart Rust Language Server"
+                    description="Restart the EmmyLua Rust Language Server (emmy_luals)"/>
+        </group>
 
     </actions>
 

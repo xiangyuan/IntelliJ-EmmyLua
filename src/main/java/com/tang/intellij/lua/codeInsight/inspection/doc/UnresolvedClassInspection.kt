@@ -27,6 +27,9 @@ import com.tang.intellij.lua.comment.psi.LuaDocVisitor
 
 class UnresolvedClassInspection : LocalInspectionTool() {
     override fun buildVisitor(holder: ProblemsHolder, isOnTheFly: Boolean, session: LocalInspectionToolSession): PsiElementVisitor {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(holder.project)) {
+            return PsiElementVisitor.EMPTY_VISITOR
+        }
         return object : LuaDocVisitor() {
             override fun visitType(o: LuaDocType) {
                 if (o is LuaDocGeneralTy) {
