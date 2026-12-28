@@ -126,7 +126,10 @@ private class LuaLspFindUsagesHandler(element: PsiElement) : FindUsagesHandler(e
             for (loc in refs) {
                 if (!loc.file.isValid) continue
                 if (!originIsStub && sourceIndex.isGeneratedStubFile(loc.file)) continue
-                if (isDeclaration && loc.file == vFile && loc.startLine == line && loc.startCharacter == col) {
+                if (isDeclaration && loc.file == vFile &&
+                    line in loc.startLine..loc.endLine &&
+                    (loc.startLine != loc.endLine || col in loc.startCharacter..loc.endCharacter)
+                ) {
                     continue
                 }
                 val psiFile = psiManager.findFile(loc.file) ?: continue

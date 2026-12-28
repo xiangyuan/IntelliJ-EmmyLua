@@ -1415,3 +1415,253 @@ end
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn prefab_lua_outlet_zero_annotation_fields_non_cs_aliases_and_cs_getter_fix() {
+    let root = make_temp_dir("prefab_outlet_binding");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/Engine/Engine.UI")).unwrap();
+    fs::create_dir_all(root.join("Assets/Engine/Engine.Http")).unwrap();
+    fs::create_dir_all(root.join("Assets/Game.Native/Common")).unwrap();
+    fs::create_dir_all(root.join("Assets/UI")).unwrap();
+    fs::create_dir_all(root.join("Product/Lua/Game/Entry")).unwrap();
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 2022.3.42f1\n",
+    )
+    .unwrap();
+
+    // C# UI controller + CustomText + single-line property getter (`return (long)...`)
+    fs::write(
+        root.join("Assets/Engine/Engine.UI/UILuaDialog.cs"),
+        r#"namespace Engine.UI
+{
+    public class UILuaDialog
+    {
+        public string UILuaPath;
+        public void CloseSelf() {}
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Engine/Engine.UI/UILuaDialog.cs.meta"),
+        "fileFormatVersion: 2\nguid: 48bf1bde8767f4eb9b04eed90f8109d0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Game.Native/Common/CustomText.cs"),
+        r#"using UnityEngine.UI;
+public class CustomText : Text
+{
+    public int VisibleLines { get; private set; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Engine/Engine.Http/TimeZoneUtils.cs"),
+        r#"namespace Engine.Http
+{
+    public static class TimeZoneUtils
+    {
+        public static long UtcSeconds { get { return (long)(100 + 200); } }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Unity `.prefab` with `LuaOutlet` (`outletInfos`) + `UILuaDialog` (`UILuaPath`) on same GameObject
+    fs::write(
+        root.join("Assets/UI/GameInit.prefab"),
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  m_Name: GameInit
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Father: {fileID: 0}
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  outletInfos:
+  - Name: Slider
+    ComponentType: UnityEngine.UI.Slider
+    TargetObject: {fileID: 201}
+  - Name: LocalVersionTxt
+    ComponentType: TMPro.TextMeshProUGUI
+    TargetObject: {fileID: 202}
+  - Name: TxtState
+    ComponentType: CustomText
+    TargetObject: {fileID: 203}
+  - Name: UpdateBottom
+    ComponentType: UnityEngine.RectTransform
+    TargetObject: {fileID: 204}
+--- !u!114 &103
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: 48bf1bde8767f4eb9b04eed90f8109d0, type: 3}
+  UILuaPath: Game.Entry.GameStartInit
+"#,
+    )
+    .unwrap();
+
+    // ZERO `---@field` annotations on `GameStartInit`!
+    let game_start_src = r#"
+local GameStartInit = Class("GameStartInit")
+
+function GameStartInit:OnShow()
+    SLIDER_VAL = self.Slider.value
+    VER_TXT = self.LocalVersionTxt.text
+    VISIBLE_LINES = self.TxtState.VisibleLines
+    TXT_STR = self.TxtState.text
+    BOTTOM_SIZE = self.UpdateBottom.sizeDelta
+    CTRL_PATH = self.controller.UILuaPath
+end
+
+return GameStartInit
+"#;
+    // Legacy file WITH old-style non-`CS.` annotations AND bound to a Prefab LuaOutlet:
+    // already-declared fields must NOT cause `duplicate-doc-field`, while new Prefab fields
+    // (`NewAddedBtn`) NOT yet annotated in Lua are seamlessly supplemented!
+    let legacy_src = r#"
+---@class LegacyDialog
+---@field LocalVersionTxt TMPro.TextMeshProUGUI
+---@field Slider UnityEngine.UI.Slider
+---@field TxtState CustomText
+---@field UpdateBottom UnityEngine.RectTransform
+---@field controller Engine.UI.UILuaDialog
+local LegacyDialog = Class("LegacyDialog")
+
+function LegacyDialog:Check()
+    LEGACY_NEW_BTN = self.NewAddedBtn.interactable
+end
+
+return LegacyDialog
+"#;
+
+    fs::write(
+        root.join("Assets/UI/LegacyDialog.prefab"),
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  m_Name: LegacyDialog
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  outletInfos:
+  - Name: Slider
+    ComponentType: UnityEngine.UI.Slider
+  - Name: NewAddedBtn
+    ComponentType: UnityEngine.UI.Button
+--- !u!114 &103
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: 48bf1bde8767f4eb9b04eed90f8109d0, type: 3}
+  UILuaPath: Game.Entry.LegacyDialog
+"#,
+    )
+    .unwrap();
+
+    let lua_root = root.join("Product/Lua");
+    fs::write(lua_root.join("Game/Entry/GameStartInit.lua"), game_start_src).unwrap();
+    fs::write(lua_root.join("Game/Entry/LegacyDialog.lua"), legacy_src).unwrap();
+
+    let out_dir = lua_root.join(".emmy").join("generated");
+    let sync = sync_workspace_metadata(&lua_root, &out_dir, &OopSynthConfig::default(), false, false)
+        .unwrap();
+
+    let prefabs = sync.prefabs.expect("prefabs report");
+    assert_eq!(prefabs.bound_lua_classes, 2);
+    assert_eq!(prefabs.bound_outlet_fields, 6);
+
+    let prefab_stub = fs::read_to_string(out_dir.join("prefab_ui_meta.d.lua")).unwrap();
+    let unity_stub = fs::read_to_string(out_dir.join("unity_xlua_scan.d.lua")).unwrap();
+    let oop_stub = fs::read_to_string(out_dir.join("oop_meta.d.lua")).unwrap();
+
+    // 1. Single-line C# property getter must NOT produce `.return()` syntax error!
+    assert!(!unity_stub.contains(".return("), "Must not emit invalid `.return()` method");
+    assert!(unity_stub.contains("---@field UtcSeconds integer"));
+    // 2. Non-CS aliases emitted for Unity UI & project C# types
+    assert!(unity_stub.contains("---@alias UnityEngine.RectTransform CS.UnityEngine.RectTransform"));
+    assert!(unity_stub.contains("---@alias UnityEngine.UI.Slider CS.UnityEngine.UI.Slider"));
+    assert!(unity_stub.contains("---@alias TMPro.TextMeshProUGUI CS.TMPro.TextMeshProUGUI"));
+    assert!(unity_stub.contains("---@alias CustomText CS.CustomText"));
+    assert!(unity_stub.contains("---@alias Engine.UI.UILuaDialog CS.Engine.UI.UILuaDialog"));
+
+    // 3. `source_index.json` maps `GameStartInit.UpdateBottom` directly to `GameInit.prefab` line 27!
+    let idx: SourceIndex =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("source_index.json")).unwrap())
+            .unwrap();
+    let outlet_loc = idx
+        .symbols
+        .get("GameStartInit.UpdateBottom")
+        .expect("LuaOutlet field indexed in source_index");
+    assert!(outlet_loc.file.ends_with("Assets/UI/GameInit.prefab"));
+    assert_eq!(outlet_loc.line, 27);
+
+    // 4. Real `VirtualWorkspace` verifies ZERO-annotation LuaOutlet field inference,
+    //    partial supplementation on LegacyDialog, AND ZERO yellow doc warnings!
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def_files(vec![
+        ("unity_xlua_scan.d.lua", &unity_stub),
+        ("oop_meta.d.lua", &oop_stub),
+        ("prefab_ui_meta.d.lua", &prefab_stub),
+        ("GameStartInit.lua", game_start_src),
+        ("LegacyDialog.lua", legacy_src),
+    ]);
+
+    for (expr, expected) in [
+        ("SLIDER_VAL", "number"),
+        ("VER_TXT", "string"),
+        ("VISIBLE_LINES", "integer"),
+        ("TXT_STR", "string"),
+        ("BOTTOM_SIZE", "CS.UnityEngine.Vector2"),
+        ("CTRL_PATH", "string"),
+        ("LEGACY_NEW_BTN", "boolean"),
+    ] {
+        let ty = ws.expr_ty(expr);
+        assert_eq!(ws.humanize_type(ty), expected, "unexpected type for {}", expr);
+    }
+
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::TypeNotFound,
+        r#"
+---@type UnityEngine.RectTransform
+local a
+---@type TMPro.TextMeshProUGUI
+local b
+---@type UnityEngine.UI.Slider
+local c
+---@type CustomText
+local d
+---@type Engine.UI.UILuaDialog
+local e
+return a, b, c, d, e
+"#
+    ));
+    // Verify `LegacyDialog.lua` (which kept its old `---@field Slider` annotations while also
+    // bound to a Prefab LuaOutlet) has ZERO `duplicate-doc-field` and ZERO `type-not-found`!
+    let mut ws_legacy = VirtualWorkspace::new_with_init_std_lib();
+    ws_legacy.def_files(vec![
+        ("unity_xlua_scan.d.lua", &unity_stub),
+        ("oop_meta.d.lua", &oop_stub),
+        ("prefab_ui_meta.d.lua", &prefab_stub),
+    ]);
+    assert!(ws_legacy.has_no_diagnostic(DiagnosticCode::DuplicateDocField, legacy_src));
+    assert!(ws_legacy.has_no_diagnostic(DiagnosticCode::TypeNotFound, legacy_src));
+
+    let _ = fs::remove_dir_all(&root);
+}

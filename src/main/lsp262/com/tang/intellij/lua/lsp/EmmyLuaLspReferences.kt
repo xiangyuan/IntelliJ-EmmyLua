@@ -172,11 +172,12 @@ object LuaLspCodeLensShowReferencesHelper {
         val expectedCount = title?.trim()?.substringBefore(' ')?.toIntOrNull()
         val withoutSelf = deduped.filterNot { loc ->
             loc.file == originFile &&
-                loc.startLine == originPos.line &&
-                loc.startCharacter == originPos.character
+                originPos.line in loc.startLine..loc.endLine &&
+                (loc.startLine != loc.endLine || originPos.character in loc.startCharacter..loc.endCharacter)
         }
 
         return when {
+            expectedCount == 0 -> withoutSelf
             expectedCount != null && withoutSelf.size == expectedCount -> withoutSelf
             withoutSelf.size < deduped.size && (expectedCount == null || deduped.size > expectedCount) -> withoutSelf
             else -> deduped

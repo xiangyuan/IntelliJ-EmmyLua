@@ -15,6 +15,12 @@ use crate::unity_scan::is_valid_ident;
 pub struct PrefabScanReport {
     pub scanned_prefabs: usize,
     pub extracted_nodes: usize,
+    #[serde(default)]
+    pub bound_lua_classes: usize,
+    #[serde(default)]
+    pub bound_outlet_fields: usize,
+    #[serde(default)]
+    pub referenced_cs_types: BTreeSet<String>,
     pub output_file: Option<String>,
     pub changed: bool,
 }
@@ -29,21 +35,59 @@ struct PrefabNode {
 }
 
 #[derive(Debug, Clone)]
+struct OutletFieldBinding {
+    name: String,
+    raw_component_type: String,
+    lua_type: String,
+    rel_file: String,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LuaClassPrefabBinding {
+    class_name: String,
+    controller_type: Option<String>,
+    source_prefabs: BTreeSet<String>,
+    binding_loc: SourceLocation,
+    fields: BTreeMap<String, OutletFieldBinding>,
+}
+
+#[derive(Debug, Clone)]
 struct PrefabUiInfo {
     prefab_name: String,
     rel_file: String,
     nodes: Vec<PrefabNode>,
 }
 
-/// Pure-Rust offline Unity `.prefab` YAML parser.
-/// Reconstructs the `GameObject` / `Transform` / `RectTransform` hierarchy and attached
-/// Unity/MonoBehaviour components (resolving script GUIDs via `.cs.meta`), emitting
-/// `.emmy/generated/prefab_ui_meta.d.lua` with typed `FindUI` / `GetUI` overloads and
-/// `-- @emmy-source: Assets/.../*.prefab:<line>` markers!
+/// Pure-Rust offline Unity `.prefab` / `.unity` YAML parser.
+/// Reconstructs:
+/// 1. `GameObject` / `Transform` / `RectTransform` hierarchy for typed `FindUI` overloads;
+/// 2. `LuaOutlet` (`outletInfos`) + `UILuaPath` / `LuaPath` bindings directly onto the
+///    bound Lua UI classes (`---@class GameStartInit` + `---@field ...`) so UI Lua scripts
+///    get full field completion, type checking, and Go-To-Definition to `.prefab` lines with
+///    ZERO manual `---@field` annotations!
 pub fn scan_unity_prefabs(
     workspace_root: &Path,
     unity_root: &Path,
     out_dir: &Path,
+    source_index: &mut SourceIndex,
+) -> Result<PrefabScanReport, std::io::Error> {
+    scan_unity_prefabs_with_classes(
+        workspace_root,
+        unity_root,
+        out_dir,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        source_index,
+    )
+}
+
+pub fn scan_unity_prefabs_with_classes(
+    workspace_root: &Path,
+    unity_root: &Path,
+    out_dir: &Path,
+    known_lua_classes: &BTreeSet<String>,
+    explicit_lua_class_fields: &BTreeMap<String, BTreeSet<String>>,
     source_index: &mut SourceIndex,
 ) -> Result<PrefabScanReport, std::io::Error> {
     let assets_dir = unity_root.join("Assets");
@@ -51,14 +95,18 @@ pub fn scan_unity_prefabs(
         return Ok(PrefabScanReport {
             scanned_prefabs: 0,
             extracted_nodes: 0,
+            bound_lua_classes: 0,
+            bound_outlet_fields: 0,
+            referenced_cs_types: BTreeSet::new(),
             output_file: None,
             changed: false,
         });
     }
 
-    // Single-pass walk over `Assets/` collecting BOTH `.cs.meta` script GUIDs and `.prefab` paths
+    // Single-pass walk over `Assets/` collecting `.cs.meta` script GUIDs, `.prefab`, and `.unity` paths
     let mut guid_to_script: BTreeMap<String, String> = BTreeMap::new();
-    let mut prefab_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut guid_to_cs_path: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut prefab_paths: Vec<(std::path::PathBuf, bool)> = Vec::new(); // (path, is_scene)
 
     for entry in WalkDir::new(&assets_dir)
         .into_iter()
@@ -81,33 +129,55 @@ pub fn scan_unity_prefabs(
                     .find_map(|l| l.trim().strip_prefix("guid:"))
                     .map(|g| g.trim().to_string())
             {
-                guid_to_script.insert(guid, format!("CS.{}", class_name));
+                let cs_path = path.with_extension("");
+                guid_to_script.insert(guid.clone(), format!("CS.{}", class_name));
+                if cs_path.is_file() {
+                    guid_to_cs_path.insert(guid, cs_path);
+                }
             }
         } else if fname.ends_with(".prefab") {
-            prefab_paths.push(path.to_path_buf());
+            prefab_paths.push((path.to_path_buf(), false));
+        } else if fname.ends_with(".unity") {
+            prefab_paths.push((path.to_path_buf(), true));
         }
     }
 
-    // Parse UI prefabs
+    // Lazy cache of script GUID -> full C# type name (`CS.Engine.UI.UILuaDialog`)
+    let mut resolved_guid_full_types: BTreeMap<String, String> = BTreeMap::new();
     let mut prefabs: Vec<PrefabUiInfo> = Vec::new();
+    let mut lua_class_bindings: BTreeMap<String, LuaClassPrefabBinding> = BTreeMap::new();
+    let mut referenced_cs_types: BTreeSet<String> = BTreeSet::new();
     let mut total_nodes = 0usize;
 
-    for path in &prefab_paths {
+    for (path, is_scene) in &prefab_paths {
+        // Check size before reading (allow up to 10MB for large UI prefabs / scenes)
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > 10 * 1024 * 1024 {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
-        // Skip binary prefabs or huge prefabs > 2MB
-        if content.len() > 2 * 1024 * 1024 || !content.starts_with("%YAML") {
+        if !content.starts_with("%YAML") {
             continue;
         }
-        // Only index UI prefabs (containing RectTransform `!u!224` or UI Button/Text/TMP)
-        if !content.contains("!u!224 ")
-            && !content.contains("m_OnClick:")
-            && !content.contains("m_FontData:")
-            && !content.contains("m_fontAsset:")
-        {
+        let has_outlet_or_lua_path = content.contains("outletInfos:")
+            || content.contains("UILuaPath:")
+            || content.contains("LuaPath:")
+            || content.contains("luaPath:")
+            || content.contains("LuaScript:");
+        let is_ui_prefab = !*is_scene
+            && (content.contains("!u!224 ")
+                || content.contains("m_OnClick:")
+                || content.contains("m_FontData:")
+                || content.contains("m_fontAsset:"));
+
+        if !has_outlet_or_lua_path && !is_ui_prefab {
             continue;
         }
+
         let rel = relative_posix_path(workspace_root, path);
         let prefab_name = path
             .file_stem()
@@ -115,27 +185,73 @@ pub fn scan_unity_prefabs(
             .unwrap_or("Prefab")
             .to_string();
 
-        let nodes = parse_prefab_yaml(&content, &guid_to_script);
-        if !nodes.is_empty() {
-            for node in &nodes {
-                let loc = SourceLocation::new(&rel, node.line, "prefab_node");
-                // Store once under `UI:<path>` (Kotlin resolves FindUI / GetUI / Find against `UI:`)
-                source_index.register_string_target(format!("UI:{}", node.path), loc.clone());
-                source_index.register_symbol(
-                    format!("PrefabUI.{}:{}", prefab_name, node.path),
-                    loc,
-                );
+        // 1. Extract LuaOutlet (`outletInfos`) + `UILuaPath`/`LuaPath` -> Lua class bindings!
+        if has_outlet_or_lua_path {
+            let parsed_bindings = parse_prefab_lua_outlets(
+                &content,
+                &rel,
+                &prefab_name,
+                known_lua_classes,
+                &guid_to_script,
+                &guid_to_cs_path,
+                &mut resolved_guid_full_types,
+            );
+            for binding in parsed_bindings {
+                if let Some(ref ctrl) = binding.controller_type {
+                    let clean = ctrl.strip_prefix("CS.").unwrap_or(ctrl);
+                    if !clean.is_empty() {
+                        referenced_cs_types.insert(clean.to_string());
+                    }
+                }
+                for field in binding.fields.values() {
+                    if !field.raw_component_type.is_empty() {
+                        referenced_cs_types.insert(field.raw_component_type.clone());
+                    }
+                }
+                merge_lua_class_binding(&mut lua_class_bindings, binding);
             }
-            total_nodes += nodes.len();
-            prefabs.push(PrefabUiInfo {
-                prefab_name,
-                rel_file: rel,
-                nodes,
-            });
+        }
+
+        // 2. Extract Transform/RectTransform node paths for UI prefabs (`<= 2MB` for speed)
+        if is_ui_prefab && content.len() <= 2 * 1024 * 1024 {
+            let nodes = parse_prefab_yaml(&content, &guid_to_script);
+            if !nodes.is_empty() {
+                for node in &nodes {
+                    let loc = SourceLocation::new(&rel, node.line, "prefab_node");
+                    source_index.register_string_target(format!("UI:{}", node.path), loc.clone());
+                    source_index.register_symbol(
+                        format!("PrefabUI.{}:{}", prefab_name, node.path),
+                        loc,
+                    );
+                }
+                total_nodes += nodes.len();
+                prefabs.push(PrefabUiInfo {
+                    prefab_name,
+                    rel_file: rel,
+                    nodes,
+                });
+            }
         }
     }
 
-    let rendered = render_prefab_meta_lua(&prefabs);
+    // Register LuaOutlet fields in `source_index` so `Cmd+Click` on `self.UpdateBottom` jumps to `.prefab`!
+    let mut total_outlet_fields = 0usize;
+    for (cls_name, binding) in &lua_class_bindings {
+        let mut member_names = Vec::with_capacity(binding.fields.len());
+        for (fname, f) in &binding.fields {
+            let loc = SourceLocation::new(&f.rel_file, f.line, "prefab_outlet")
+                .with_owner(cls_name);
+            source_index.register_symbol(format!("{}.{}", cls_name, fname), loc);
+            member_names.push(fname.clone());
+            total_outlet_fields += 1;
+        }
+        if !member_names.is_empty() {
+            source_index.register_class_members(cls_name, member_names);
+        }
+    }
+
+    let rendered =
+        render_prefab_meta_lua(&prefabs, &lua_class_bindings, explicit_lua_class_fields);
     fs::create_dir_all(out_dir)?;
     let out_file = out_dir.join("prefab_ui_meta.d.lua");
     let changed = write_if_changed(&out_file, &rendered)?;
@@ -143,6 +259,9 @@ pub fn scan_unity_prefabs(
     Ok(PrefabScanReport {
         scanned_prefabs: prefabs.len(),
         extracted_nodes: total_nodes,
+        bound_lua_classes: lua_class_bindings.len(),
+        bound_outlet_fields: total_outlet_fields,
+        referenced_cs_types,
         output_file: Some(out_file.to_string_lossy().to_string()),
         changed,
     })
@@ -451,10 +570,481 @@ fn extract_guid(line: &str) -> Option<String> {
     }
 }
 
-fn render_prefab_meta_lua(prefabs: &[PrefabUiInfo]) -> String {
+#[derive(Default)]
+struct RawMonoLuaScript {
+    go_id: String,
+    lua_path: String,
+    script_guid: Option<String>,
+    line: usize,
+}
+
+#[derive(Default)]
+struct RawMonoOutlet {
+    go_id: String,
+    entries: Vec<(String, String, usize)>, // (Name, ComponentType, line)
+}
+
+fn parse_prefab_lua_outlets(
+    content: &str,
+    rel_file: &str,
+    prefab_name: &str,
+    known_lua_classes: &BTreeSet<String>,
+    guid_to_script: &BTreeMap<String, String>,
+    guid_to_cs_path: &BTreeMap<String, std::path::PathBuf>,
+    resolved_guid_cache: &mut BTreeMap<String, String>,
+) -> Vec<LuaClassPrefabBinding> {
+    let mut lua_scripts: Vec<RawMonoLuaScript> = Vec::new();
+    let mut outlets: Vec<RawMonoOutlet> = Vec::new();
+
+    // State per `--- !u!114` MonoBehaviour block
+    let mut in_mono = false;
+    let mut cur_go_id = String::new();
+    let mut cur_script_guid: Option<String> = None;
+    let mut cur_lua_path: Option<(String, usize)> = None;
+    let mut in_outlet_list = false;
+    let mut cur_outlets: Vec<(String, String, usize)> = Vec::new();
+    let mut pending_outlet_name: Option<(String, usize)> = None;
+    let mut pending_outlet_type: Option<String> = None;
+
+    let flush_pending_outlet =
+        |cur_outlets: &mut Vec<(String, String, usize)>,
+         pending_name: &mut Option<(String, usize)>,
+         pending_type: &mut Option<String>| {
+            if let Some((name, line)) = pending_name.take() {
+                let comp = pending_type.take().unwrap_or_default();
+                if is_valid_ident(&name) {
+                    cur_outlets.push((name, comp, line));
+                }
+            } else {
+                *pending_type = None;
+            }
+        };
+
+    let flush_mono =
+        |lua_scripts: &mut Vec<RawMonoLuaScript>,
+         outlets: &mut Vec<RawMonoOutlet>,
+         cur_go_id: &mut String,
+         cur_script_guid: &mut Option<String>,
+         cur_lua_path: &mut Option<(String, usize)>,
+         cur_outlets: &mut Vec<(String, String, usize)>| {
+            if let Some((lpath, lline)) = cur_lua_path.take()
+                && !cur_go_id.is_empty()
+            {
+                lua_scripts.push(RawMonoLuaScript {
+                    go_id: cur_go_id.clone(),
+                    lua_path: lpath,
+                    script_guid: cur_script_guid.clone(),
+                    line: lline,
+                });
+            }
+            if !cur_outlets.is_empty() {
+                outlets.push(RawMonoOutlet {
+                    go_id: cur_go_id.clone(),
+                    entries: std::mem::take(cur_outlets),
+                });
+            }
+            cur_go_id.clear();
+            *cur_script_guid = None;
+        };
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+
+        if let Some(header) = trimmed.strip_prefix("--- !u!") {
+            if in_mono {
+                flush_pending_outlet(
+                    &mut cur_outlets,
+                    &mut pending_outlet_name,
+                    &mut pending_outlet_type,
+                );
+                flush_mono(
+                    &mut lua_scripts,
+                    &mut outlets,
+                    &mut cur_go_id,
+                    &mut cur_script_guid,
+                    &mut cur_lua_path,
+                    &mut cur_outlets,
+                );
+            }
+            let cid = header
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            in_mono = cid == 114;
+            in_outlet_list = false;
+            continue;
+        }
+
+        if !in_mono {
+            continue;
+        }
+
+        if trimmed.starts_with("m_GameObject:") {
+            if let Some(gid) = extract_file_id(trimmed) {
+                cur_go_id = gid;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("m_Script:") {
+            cur_script_guid = extract_guid(trimmed);
+            continue;
+        }
+
+        if trimmed.starts_with("outletInfos:") {
+            in_outlet_list = !trimmed.ends_with("[]");
+            continue;
+        }
+
+        if in_outlet_list {
+            // Item starts with `- Name: Foo` (2 spaces + `- Name:`)
+            if let Some(rest) = trimmed.strip_prefix("- Name:") {
+                flush_pending_outlet(
+                    &mut cur_outlets,
+                    &mut pending_outlet_name,
+                    &mut pending_outlet_type,
+                );
+                let name = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !name.is_empty() {
+                    pending_outlet_name = Some((name, line_no));
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("ComponentType:") {
+                let comp = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                pending_outlet_type = Some(comp);
+                continue;
+            }
+            if trimmed.starts_with("TargetObject:") || trimmed.starts_with("Object:") {
+                continue;
+            }
+            // Any other top-level MonoBehaviour key (2-space indented, not `- `) ends `outletInfos:`
+            if raw_line.starts_with("  ")
+                && !raw_line.starts_with("   ")
+                && !trimmed.starts_with('-')
+            {
+                flush_pending_outlet(
+                    &mut cur_outlets,
+                    &mut pending_outlet_name,
+                    &mut pending_outlet_type,
+                );
+                in_outlet_list = false;
+            }
+        }
+
+        if let Some(lpath) = extract_lua_script_path_field(trimmed) {
+            cur_lua_path = Some((lpath, line_no));
+        }
+    }
+
+    if in_mono {
+        flush_pending_outlet(
+            &mut cur_outlets,
+            &mut pending_outlet_name,
+            &mut pending_outlet_type,
+        );
+        flush_mono(
+            &mut lua_scripts,
+            &mut outlets,
+            &mut cur_go_id,
+            &mut cur_script_guid,
+            &mut cur_lua_path,
+            &mut cur_outlets,
+        );
+    }
+
+    if lua_scripts.is_empty() && outlets.is_empty() {
+        return Vec::new();
+    }
+
+    // Index outlets by GameObject fileID
+    let mut outlets_by_go: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+    for o in &outlets {
+        outlets_by_go
+            .entry(o.go_id.clone())
+            .or_default()
+            .extend(o.entries.iter().cloned());
+    }
+
+    let mut result = Vec::new();
+    let mut matched_outlet_gos: BTreeSet<String> = BTreeSet::new();
+
+    for script in &lua_scripts {
+        let Some(cls_name) = resolve_lua_class_from_path(&script.lua_path) else {
+            continue;
+        };
+        let controller_type = script.script_guid.as_deref().and_then(|g| {
+            resolve_full_cs_type_for_guid(g, guid_to_script, guid_to_cs_path, resolved_guid_cache)
+        });
+
+        let mut field_entries = outlets_by_go.get(&script.go_id).cloned().unwrap_or_default();
+        if !field_entries.is_empty() {
+            matched_outlet_gos.insert(script.go_id.clone());
+        } else if lua_scripts.len() == 1 && outlets.len() == 1 {
+            // Single Lua binding + single LuaOutlet in prefab -> pair even if on child GO
+            field_entries = outlets[0].entries.clone();
+            matched_outlet_gos.insert(outlets[0].go_id.clone());
+        }
+
+        let mut fields = BTreeMap::new();
+        for (fname, raw_comp, fline) in field_entries {
+            let (norm_raw, lua_ty) = normalize_outlet_component_type(&raw_comp);
+            fields.entry(fname.clone()).or_insert(OutletFieldBinding {
+                name: fname,
+                raw_component_type: norm_raw,
+                lua_type: lua_ty,
+                rel_file: rel_file.to_string(),
+                line: fline,
+            });
+        }
+
+        let mut source_prefabs = BTreeSet::new();
+        source_prefabs.insert(prefab_name.to_string());
+        result.push(LuaClassPrefabBinding {
+            class_name: cls_name,
+            controller_type,
+            source_prefabs,
+            binding_loc: SourceLocation::new(rel_file, script.line, "prefab_outlet"),
+            fields,
+        });
+    }
+
+    // Fallback: prefab with 1 LuaOutlet and NO explicit `LuaPath`, whose prefab stem matches a known Lua class
+    if lua_scripts.is_empty()
+        && outlets.len() == 1
+        && known_lua_classes.contains(prefab_name)
+    {
+        let mut fields = BTreeMap::new();
+        let first_line = outlets[0].entries.first().map(|e| e.2).unwrap_or(1);
+        for (fname, raw_comp, fline) in &outlets[0].entries {
+            let (norm_raw, lua_ty) = normalize_outlet_component_type(raw_comp);
+            fields.entry(fname.clone()).or_insert(OutletFieldBinding {
+                name: fname.clone(),
+                raw_component_type: norm_raw,
+                lua_type: lua_ty,
+                rel_file: rel_file.to_string(),
+                line: *fline,
+            });
+        }
+        let mut source_prefabs = BTreeSet::new();
+        source_prefabs.insert(prefab_name.to_string());
+        result.push(LuaClassPrefabBinding {
+            class_name: prefab_name.to_string(),
+            controller_type: None,
+            source_prefabs,
+            binding_loc: SourceLocation::new(rel_file, first_line, "prefab_outlet"),
+            fields,
+        });
+    }
+
+    result
+}
+
+fn extract_lua_script_path_field(trimmed_line: &str) -> Option<String> {
+    for prefix in [
+        "UILuaPath:",
+        "LuaPath:",
+        "luaPath:",
+        "LuaScript:",
+        "luaScript:",
+        "ScriptPath:",
+        "LuaClass:",
+    ] {
+        if let Some(rest) = trimmed_line.strip_prefix(prefix) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_lua_class_from_path(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(".lua.txt")
+        .trim_end_matches(".lua")
+        .replace(['/', '\\'], ".");
+    let last = cleaned.rsplit('.').next()?.trim();
+    if is_valid_ident(last) {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_outlet_component_type(raw: &str) -> (String, String) {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty() {
+        return (String::new(), "CS.UnityEngine.GameObject".to_string());
+    }
+    let without_cs = cleaned.strip_prefix("CS.").unwrap_or(cleaned);
+    let full = match without_cs {
+        "GameObject" => "UnityEngine.GameObject",
+        "Transform" => "UnityEngine.Transform",
+        "RectTransform" => "UnityEngine.RectTransform",
+        "Component" => "UnityEngine.Component",
+        "Canvas" => "UnityEngine.Canvas",
+        "CanvasGroup" => "UnityEngine.CanvasGroup",
+        "Camera" => "UnityEngine.Camera",
+        "Animator" => "UnityEngine.Animator",
+        "AudioSource" => "UnityEngine.AudioSource",
+        "SpriteRenderer" => "UnityEngine.SpriteRenderer",
+        "ParticleSystem" => "UnityEngine.ParticleSystem",
+        "Button" => "UnityEngine.UI.Button",
+        "Text" => "UnityEngine.UI.Text",
+        "Image" => "UnityEngine.UI.Image",
+        "RawImage" => "UnityEngine.UI.RawImage",
+        "Slider" => "UnityEngine.UI.Slider",
+        "Toggle" => "UnityEngine.UI.Toggle",
+        "ScrollRect" => "UnityEngine.UI.ScrollRect",
+        "InputField" => "UnityEngine.UI.InputField",
+        "TMP_Text" => "TMPro.TMP_Text",
+        "TextMeshProUGUI" => "TMPro.TextMeshProUGUI",
+        "TextMeshPro" => "TMPro.TextMeshPro",
+        other => other,
+    };
+    (full.to_string(), format!("CS.{}", full))
+}
+
+fn resolve_full_cs_type_for_guid(
+    guid: &str,
+    guid_to_script: &BTreeMap<String, String>,
+    guid_to_cs_path: &BTreeMap<String, std::path::PathBuf>,
+    cache: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(hit) = cache.get(guid) {
+        return Some(hit.clone());
+    }
+    let short_cs = guid_to_script.get(guid)?;
+    let short_name = short_cs.strip_prefix("CS.").unwrap_or(short_cs);
+    let full = if let Some(cs_path) = guid_to_cs_path.get(guid)
+        && let Ok(content) = fs::read_to_string(cs_path)
+    {
+        let ns = content.lines().take(60).find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("namespace ")?;
+            let ns = rest.trim_end_matches('{').trim_end_matches(';').trim();
+            if ns.is_empty() {
+                None
+            } else {
+                Some(ns.to_string())
+            }
+        });
+        match ns {
+            Some(n) => format!("CS.{}.{}", n, short_name),
+            None => short_cs.clone(),
+        }
+    } else {
+        short_cs.clone()
+    };
+    cache.insert(guid.to_string(), full.clone());
+    Some(full)
+}
+
+fn merge_lua_class_binding(
+    map: &mut BTreeMap<String, LuaClassPrefabBinding>,
+    incoming: LuaClassPrefabBinding,
+) {
+    match map.get_mut(&incoming.class_name) {
+        Some(existing) => {
+            if existing.controller_type.is_none() {
+                existing.controller_type = incoming.controller_type;
+            }
+            existing.source_prefabs.extend(incoming.source_prefabs);
+            for (k, v) in incoming.fields {
+                existing.fields.entry(k).or_insert(v);
+            }
+        }
+        None => {
+            map.insert(incoming.class_name.clone(), incoming);
+        }
+    }
+}
+
+fn render_prefab_meta_lua(
+    prefabs: &[PrefabUiInfo],
+    lua_class_bindings: &BTreeMap<String, LuaClassPrefabBinding>,
+    explicit_lua_class_fields: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
     let mut out = String::new();
     out.push_str("---@meta\n");
-    out.push_str("-- Auto-generated by emmy_luals (Offline Unity .prefab YAML UI Node Indexer).\n\n");
+    out.push_str("-- Auto-generated by emmy_luals (Offline Unity .prefab YAML UI Node & LuaOutlet Indexer).\n\n");
+
+    if prefabs.is_empty() && lua_class_bindings.is_empty() {
+        return out;
+    }
+
+    // 1. Direct `LuaOutlet` (`outletInfos`) -> Lua UI class partial field augmentation!
+    //    Allows UI scripts (`GameStartInit`, `StoreEntryDialog`, etc.) to access `self.Slider`,
+    //    `self.TitleText`, `self.controller`, `self.gameObject`, `self.transform` with full
+    //    type inference and Go-To-Definition to `.prefab` lines WITHOUT manual `---@field` annotations!
+    //    Any field already explicitly declared via `---@field` in user Lua is skipped to guarantee
+    //    ZERO `duplicate-doc-field` warnings on legacy-annotated files!
+    if !lua_class_bindings.is_empty() {
+        let mut emitted_header = false;
+
+        for (cls_name, binding) in lua_class_bindings {
+            let existing = explicit_lua_class_fields.get(cls_name);
+            let has_explicit = |fname: &str| existing.map(|s| s.contains(fname)).unwrap_or(false);
+
+            let mut lines_to_emit: Vec<String> = Vec::new();
+            if let Some(ctrl_ty) = &binding.controller_type
+                && !has_explicit("controller")
+            {
+                lines_to_emit.push(format!("---@field controller {}\n", ctrl_ty));
+            }
+            if !has_explicit("gameObject") {
+                lines_to_emit.push("---@field gameObject CS.UnityEngine.GameObject\n".to_string());
+            }
+            if !has_explicit("transform") {
+                lines_to_emit.push("---@field transform CS.UnityEngine.Transform\n".to_string());
+            }
+            for field in binding.fields.values() {
+                if has_explicit(&field.name) {
+                    continue;
+                }
+                let floc = SourceLocation::new(&field.rel_file, field.line, "prefab_outlet");
+                lines_to_emit.push(format!(
+                    "{}\n---@field {} {}\n",
+                    floc.format_marker(),
+                    field.name,
+                    field.lua_type
+                ));
+            }
+
+            if lines_to_emit.is_empty() {
+                continue;
+            }
+            if !emitted_header {
+                out.push_str("-- ============================================================\n");
+                out.push_str("-- Prefab LuaOutlet -> Lua UI Class Bindings (Zero-Annotation)\n");
+                out.push_str("-- ============================================================\n\n");
+                emitted_header = true;
+            }
+
+            let prefab_list: Vec<&str> = binding
+                .source_prefabs
+                .iter()
+                .take(4)
+                .map(String::as_str)
+                .collect();
+            out.push_str(&binding.binding_loc.format_marker());
+            out.push('\n');
+            out.push_str(&format!(
+                "--- Auto-bound from Unity Prefab LuaOutlet ({})\n",
+                prefab_list.join(", ")
+            ));
+            out.push_str(&format!("---@class {}\n", cls_name));
+            for l in lines_to_emit {
+                out.push_str(&l);
+            }
+            out.push('\n');
+        }
+    }
 
     if prefabs.is_empty() {
         return out;

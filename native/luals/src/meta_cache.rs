@@ -17,8 +17,8 @@ use crate::static_infer::{CachedStaticFileFacts, StaticInferReport};
 use crate::string_rules::{StringRulesReport, WorkspaceRulesConfig};
 use crate::unity_scan::UnityScanReport;
 
-pub const SYNC_CACHE_SCHEMA_VERSION: u32 = 4;
-pub const SYNC_CACHE_FILENAME: &str = ".sync_cache_v4.json";
+pub const SYNC_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const SYNC_CACHE_FILENAME: &str = ".sync_cache_v5.json";
 pub const LUA_FILE_CACHE_FILENAME: &str = ".lua_file_cache_v1.json";
 
 /// Separate per-file Lua AST fact cache so warm no-op syncs never even read/deserialize
@@ -407,7 +407,10 @@ pub fn compute_workspace_fingerprints(
                     .unwrap_or_else(|_| p.to_string_lossy().to_string());
                 let (sz, mt) = stamp_from_entry(&entry);
                 unity_entries.push((rel, sz, mt));
-            } else if fname.ends_with(".prefab") || fname.ends_with(".cs.meta") {
+            } else if fname.ends_with(".prefab")
+                || fname.ends_with(".unity")
+                || fname.ends_with(".cs.meta")
+            {
                 let rel = p
                     .strip_prefix(u_root)
                     .map(rel_to_posix)

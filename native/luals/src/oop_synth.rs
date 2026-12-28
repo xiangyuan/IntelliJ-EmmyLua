@@ -86,6 +86,8 @@ pub struct OopSynthReport {
     pub synthesized_classes: Vec<SynthesizedClass>,
     pub detected_factories: Vec<String>,
     pub cross_file_merged_members: usize,
+    #[serde(default)]
+    pub explicit_class_fields: BTreeMap<String, BTreeSet<String>>,
     pub output_file: Option<String>,
     pub changed: bool,
 }
@@ -120,6 +122,8 @@ pub struct CachedAssignMember {
 pub struct CachedOopFileFacts {
     pub rel_path: String,
     pub explicit_classes: Vec<(String, usize)>,
+    #[serde(default)]
+    pub explicit_class_fields: BTreeMap<String, Vec<String>>,
     pub declared_classes: Vec<SynthesizedClass>,
     pub detected_factories: Vec<String>,
     pub module_classes: Vec<(String, String)>,
@@ -166,6 +170,7 @@ pub fn synthesize_workspace_oop_incremental(
 ) -> Result<OopSynthReport, std::io::Error> {
     let files = collect_workspace_lua_files(workspace_root);
     let mut explicit_classes = BTreeSet::new();
+    let mut explicit_class_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut all_classes: BTreeMap<String, SynthesizedClass> = BTreeMap::new();
     let mut detected_factories = BTreeSet::new();
     let mut factory_ctor_votes: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
@@ -221,6 +226,12 @@ pub fn synthesize_workspace_oop_incremental(
                     has_explicit_annotation: true,
                 })
                 .has_explicit_annotation = true;
+        }
+        for (cls, fnames) in &facts.explicit_class_fields {
+            explicit_class_fields
+                .entry(cls.clone())
+                .or_default()
+                .extend(fnames.iter().cloned());
         }
         for f in &facts.detected_factories {
             detected_factories.insert(f.clone());
@@ -311,9 +322,58 @@ pub fn synthesize_workspace_oop_incremental(
         synthesized_classes: synthesized_list,
         detected_factories: detected_factories.into_iter().collect(),
         cross_file_merged_members,
+        explicit_class_fields,
         output_file: Some(out_file.to_string_lossy().to_string()),
         changed,
     })
+}
+
+fn extract_explicit_doc_class_fields(content: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !content.contains("---@class") || !content.contains("---@field") {
+        return out;
+    }
+    let mut current_class: Option<String> = None;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("---@class ") {
+            let cls = rest
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || c == ':' || c == '<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            current_class = if cls.is_empty() {
+                None
+            } else {
+                Some(cls.to_string())
+            };
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("---@field ") {
+            if let Some(ref cls) = current_class {
+                let mut tokens = rest.split_whitespace();
+                let first = tokens.next().unwrap_or("");
+                let raw_name = if matches!(first, "public" | "private" | "protected" | "package") {
+                    tokens.next().unwrap_or("")
+                } else {
+                    first
+                };
+                let fname = raw_name.trim_end_matches('?');
+                if !fname.is_empty() {
+                    let list = out.entry(cls.clone()).or_default();
+                    if !list.iter().any(|existing| existing == fname) {
+                        list.push(fname.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if !trimmed.starts_with("--") {
+            current_class = None;
+        }
+    }
+    out
 }
 
 fn register_module_paths(rel_path: &str, source_index: &mut SourceIndex) {
@@ -343,6 +403,7 @@ fn extract_oop_file_facts(
 
     let mut explicit_classes_set = BTreeSet::new();
     let mut explicit_classes = Vec::new();
+    let explicit_class_fields = extract_explicit_doc_class_fields(content);
     let mut declared_map: BTreeMap<String, SynthesizedClass> = BTreeMap::new();
     let mut detected_factories_set = BTreeSet::new();
     let mut module_to_class: BTreeMap<String, String> = BTreeMap::new();
@@ -597,6 +658,7 @@ fn extract_oop_file_facts(
     CachedOopFileFacts {
         rel_path: source_file.to_string(),
         explicit_classes,
+        explicit_class_fields,
         declared_classes: declared_map.into_values().collect(),
         detected_factories: detected_factories_set.into_iter().collect(),
         module_classes: module_to_class.into_iter().collect(),

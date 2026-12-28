@@ -215,6 +215,26 @@ pub fn scan_unity_xlua_with_index(
     unity_version: Option<&str>,
     source_index: &mut SourceIndex,
 ) -> Result<UnityScanReport, std::io::Error> {
+    scan_unity_xlua_with_context(
+        workspace_root,
+        unity_root,
+        out_dir,
+        unity_version,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        source_index,
+    )
+}
+
+pub fn scan_unity_xlua_with_context(
+    workspace_root: &Path,
+    unity_root: &Path,
+    out_dir: &Path,
+    unity_version: Option<&str>,
+    extra_cs_refs: &BTreeSet<String>,
+    known_lua_classes: &BTreeSet<String>,
+    source_index: &mut SourceIndex,
+) -> Result<UnityScanReport, std::io::Error> {
     let assets_dir = unity_root.join("Assets");
     let scan_root = if assets_dir.is_dir() {
         assets_dir.as_path()
@@ -222,8 +242,12 @@ pub fn scan_unity_xlua_with_index(
         unity_root
     };
 
-    // Fast pre-scan of workspace Lua files to see which `CS.<Ns>.*` namespaces Lua actually uses
-    let referenced_cs_prefixes = collect_lua_referenced_cs_prefixes(workspace_root);
+    // Fast pre-scan of workspace Lua files (both `CS.*` code refs and `---@type`/`---@field` doc refs)
+    // merged with `LuaOutlet` `ComponentType` references from `.prefab` files!
+    let mut referenced_cs_prefixes = collect_lua_referenced_cs_prefixes(workspace_root);
+    for raw in extra_cs_refs {
+        insert_cs_prefix_chain(&mut referenced_cs_prefixes, raw);
+    }
 
     let mut types: BTreeMap<String, CsTypeMeta> = BTreeMap::new();
 
@@ -332,11 +356,23 @@ pub fn scan_unity_xlua_with_index(
     let dll_has_unity_core = types.contains_key("UnityEngine.GameObject");
     let emit_core_fallback = !editor_api_exists && !dll_has_unity_core;
 
+    // Ensure common Unity UI / TMPro types referenced by Prefab LuaOutlets or Lua doc comments
+    // (e.g. `UnityEngine.UI.Slider`, `TMPro.TextMeshProUGUI`, `UnityEngine.CanvasGroup`) always
+    // exist even when Unity Editor Managed DLLs are not installed locally!
+    if !editor_api_exists {
+        ensure_missing_unity_ui_types(&mut types, &referenced_cs_prefixes, emit_core_fallback);
+    }
+
     // On massive Unity repos (2,000+ C# classes), emit all Lua-referenced CS namespaces,
-    // xLua-wrapped types, and core UnityEngine/UI/TMPro types so `unity_xlua_scan.d.lua`
-    // stays lean and fast for LSP startup indexing while `source_index.json` covers 100%!
+    // LuaOutlet component types, xLua-wrapped types, and core UnityEngine/UI/TMPro types so
+    // `unity_xlua_scan.d.lua` stays lean and fast while `source_index.json` covers 100%!
     let emitted_types = filter_emitted_cs_types(&types, &referenced_cs_prefixes);
-    let rendered = render_unity_xlua_meta(&emitted_types, &cs_globals, emit_core_fallback);
+    let rendered = render_unity_xlua_meta(
+        &emitted_types,
+        &cs_globals,
+        known_lua_classes,
+        emit_core_fallback,
+    );
 
     fs::create_dir_all(out_dir)?;
     let out_file = out_dir.join("unity_xlua_scan.d.lua");
@@ -356,39 +392,90 @@ pub fn scan_unity_xlua_with_index(
     })
 }
 
+fn insert_cs_prefix_chain(prefixes: &mut BTreeSet<String>, raw_chain: &str) {
+    let chain = raw_chain
+        .trim()
+        .trim_start_matches("CS.")
+        .trim_end_matches('.');
+    if chain.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = chain.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || !parts.iter().all(|p| is_valid_ident(p)) {
+        return;
+    }
+    prefixes.insert(chain.to_string());
+    if let Some(first) = parts.first() {
+        prefixes.insert((*first).to_string());
+    }
+    if parts.len() >= 2 {
+        prefixes.insert(format!("{}.{}", parts[0], parts[1]));
+    }
+    if parts.len() >= 3 {
+        prefixes.insert(format!("{}.{}.{}", parts[0], parts[1], parts[2]));
+    }
+}
+
 pub fn collect_lua_referenced_cs_prefixes(workspace_root: &Path) -> BTreeSet<String> {
     let mut prefixes = BTreeSet::new();
     for path in collect_workspace_lua_files(workspace_root) {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if !content.contains("CS.") {
-            continue;
+        if content.contains("CS.") {
+            let bytes = content.as_bytes();
+            let mut i = 0usize;
+            while let Some(pos) = content[i..].find("CS.") {
+                let start = i + pos + 3;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'.')
+                {
+                    end += 1;
+                }
+                let chain = content[start..end].trim_end_matches('.');
+                insert_cs_prefix_chain(&mut prefixes, chain);
+                i = end.max(start);
+            }
         }
-        let bytes = content.as_bytes();
-        let mut i = 0usize;
-        while let Some(pos) = content[i..].find("CS.") {
-            let start = i + pos + 3;
-            let mut end = start;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.')
-            {
-                end += 1;
+
+        // Also scan EmmyLua doc annotations (`---@field`, `---@type`, `---@param`, `---@return`)
+        // for C# type names written WITHOUT `CS.` (e.g. `UnityEngine.RectTransform`, `CustomText`,
+        // `Engine.Lib.AppVersion`, `TMPro.TextMeshProUGUI`)!
+        if content.contains("---@") {
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                let doc_body = if let Some(r) = trimmed.strip_prefix("---@type ") {
+                    Some(r)
+                } else if let Some(r) = trimmed.strip_prefix("---@return ") {
+                    Some(r)
+                } else if let Some(r) = trimmed.strip_prefix("---@field ") {
+                    // Skip field name token
+                    r.trim_start().split_once(char::is_whitespace).map(|(_, rest)| rest)
+                } else if let Some(r) = trimmed.strip_prefix("---@param ") {
+                    r.trim_start().split_once(char::is_whitespace).map(|(_, rest)| rest)
+                } else {
+                    None
+                };
+                if let Some(body) = doc_body {
+                    let type_tok = body
+                        .trim_start()
+                        .split(|c: char| c.is_whitespace() || c == '@' || c == ',' || c == '#')
+                        .next()
+                        .unwrap_or("");
+                    for union_part in type_tok.split('|') {
+                        let clean = union_part
+                            .trim()
+                            .trim_end_matches('?')
+                            .trim_end_matches("[]");
+                        if clean.contains('.') || (clean.len() >= 3 && clean.as_bytes()[0].is_ascii_uppercase()) {
+                            insert_cs_prefix_chain(&mut prefixes, clean);
+                        }
+                    }
+                }
             }
-            let chain = content[start..end].trim_end_matches('.');
-            if !chain.is_empty() {
-                let parts: Vec<&str> = chain.split('.').filter(|s| !s.is_empty()).collect();
-                if let Some(first) = parts.first() {
-                    prefixes.insert((*first).to_string());
-                }
-                if parts.len() >= 2 {
-                    prefixes.insert(format!("{}.{}", parts[0], parts[1]));
-                }
-                if parts.len() >= 3 {
-                    prefixes.insert(format!("{}.{}.{}", parts[0], parts[1], parts[2]));
-                }
-            }
-            i = end.max(start);
         }
     }
     prefixes
@@ -704,8 +791,8 @@ fn parse_cs_source_file(
                         .map(|b| b.contains("MonoBehaviour") || b.contains("ScriptableObject"))
                         .unwrap_or(false)
                     || content.contains("LuaCallCSharp")
-                    || content.contains("public class ")
-                    || content.contains("public struct ");
+                    || content.contains(" class ")
+                    || content.contains(" struct ");
                 pending_xlua_attr = false;
 
                 if should_capture {
@@ -1035,8 +1122,12 @@ fn parse_cs_member_line(
         }
     }
 
-    // Method: `<RetType> <Name>(<Params>)`
+    // Method: `<RetType> <Name>(<Params>)` — only match `(` appearing BEFORE `{` or `=`
+    // so single-line C# properties like `public static long UtcSeconds { get { return (long)... } }`
+    // are parsed as properties instead of a bogus `return()` method!
+    let body_start = rest.find(['{', '=']);
     if let Some(lparen) = rest.find('(')
+        && body_start.map(|p| lparen < p).unwrap_or(true)
         && let Some(rparen) = rest[lparen + 1..].find(')')
     {
         let before_paren = rest[..lparen].trim();
@@ -1045,7 +1136,7 @@ fn parse_cs_member_line(
         let raw_name = split.next().unwrap_or("").trim();
         let raw_ret = split.next().unwrap_or("").trim();
         let method_name = raw_name.split('<').next().unwrap_or(raw_name).trim();
-        if !raw_ret.is_empty() && is_valid_ident(method_name) {
+        if !raw_ret.is_empty() && is_valid_ident(method_name) && !is_lua_keyword(method_name) {
             meta.method_locs
                 .entry(method_name.to_string())
                 .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_method"));
@@ -1081,7 +1172,7 @@ fn parse_cs_member_line(
     let mut split = before_body.rsplitn(2, char::is_whitespace);
     let field_name = split.next().unwrap_or("").trim();
     let field_type = split.next().unwrap_or("").trim();
-    if !field_type.is_empty() && is_valid_ident(field_name) {
+    if !field_type.is_empty() && is_valid_ident(field_name) && !is_lua_keyword(field_name) {
         meta.field_locs
             .entry(field_name.to_string())
             .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_field"));
@@ -1201,15 +1292,99 @@ fn resolve_cs_type_name(base: &str, current_ns: &str) -> String {
         "ScriptableObject" => "UnityEngine.ScriptableObject".to_string(),
         "Component" => "UnityEngine.Component".to_string(),
         "Object" => "UnityEngine.Object".to_string(),
+        "Text" => "UnityEngine.UI.Text".to_string(),
+        "Button" => "UnityEngine.UI.Button".to_string(),
+        "Image" => "UnityEngine.UI.Image".to_string(),
+        "RawImage" => "UnityEngine.UI.RawImage".to_string(),
+        "Slider" => "UnityEngine.UI.Slider".to_string(),
+        "Toggle" => "UnityEngine.UI.Toggle".to_string(),
+        "ScrollRect" => "UnityEngine.UI.ScrollRect".to_string(),
+        "InputField" => "UnityEngine.UI.InputField".to_string(),
+        "TMP_Text" => "TMPro.TMP_Text".to_string(),
+        "TextMeshProUGUI" => "TMPro.TextMeshProUGUI".to_string(),
+        "TextMeshPro" => "TMPro.TextMeshPro".to_string(),
         _ if base.contains('.') => base.to_string(),
         _ if !current_ns.is_empty() => format!("{}.{}", current_ns, base),
         _ => base.to_string(),
     }
 }
 
+fn ensure_missing_unity_ui_types(
+    types: &mut BTreeMap<String, CsTypeMeta>,
+    referenced: &BTreeSet<String>,
+    emit_core_fallback: bool,
+) {
+    let builtins: &[(&str, Option<&str>, &[(&str, &str)])] = &[
+        ("UnityEngine.Object", None, &[("name", "string")]),
+        ("UnityEngine.Component", Some("UnityEngine.Object"), &[("gameObject", "CS.UnityEngine.GameObject"), ("transform", "CS.UnityEngine.Transform"), ("tag", "string")]),
+        ("UnityEngine.Transform", Some("UnityEngine.Component"), &[("position", "CS.UnityEngine.Vector3"), ("localPosition", "CS.UnityEngine.Vector3"), ("localScale", "CS.UnityEngine.Vector3"), ("parent", "CS.UnityEngine.Transform"), ("childCount", "integer")]),
+        ("UnityEngine.RectTransform", Some("UnityEngine.Transform"), &[("anchoredPosition", "CS.UnityEngine.Vector2"), ("sizeDelta", "CS.UnityEngine.Vector2")]),
+        ("UnityEngine.UI.Button", Some("UnityEngine.Component"), &[("interactable", "boolean"), ("onClick", "any")]),
+        ("UnityEngine.UI.Text", Some("UnityEngine.Component"), &[("text", "string"), ("color", "CS.UnityEngine.Color")]),
+        ("UnityEngine.UI.Image", Some("UnityEngine.Component"), &[("sprite", "any"), ("color", "CS.UnityEngine.Color"), ("fillAmount", "number")]),
+        ("UnityEngine.Coroutine", None, &[]),
+        ("UnityEngine.Canvas", Some("UnityEngine.Component"), &[("sortingOrder", "integer"), ("overrideSorting", "boolean")]),
+        ("UnityEngine.CanvasGroup", Some("UnityEngine.Component"), &[("alpha", "number"), ("interactable", "boolean"), ("blocksRaycasts", "boolean")]),
+        ("UnityEngine.Camera", Some("UnityEngine.Component"), &[("main", "CS.UnityEngine.Camera"), ("orthographicSize", "number")]),
+        ("UnityEngine.Animator", Some("UnityEngine.Component"), &[("speed", "number"), ("enabled", "boolean")]),
+        ("UnityEngine.AudioSource", Some("UnityEngine.Component"), &[("volume", "number"), ("isPlaying", "boolean"), ("loop", "boolean")]),
+        ("UnityEngine.ParticleSystem", Some("UnityEngine.Component"), &[("isPlaying", "boolean")]),
+        ("UnityEngine.SpriteRenderer", Some("UnityEngine.Component"), &[("sprite", "CS.UnityEngine.Sprite"), ("color", "CS.UnityEngine.Color"), ("sortingOrder", "integer")]),
+        ("UnityEngine.BoxCollider2D", Some("UnityEngine.Component"), &[("size", "CS.UnityEngine.Vector2"), ("offset", "CS.UnityEngine.Vector2"), ("enabled", "boolean")]),
+        ("UnityEngine.UI.Slider", Some("UnityEngine.Component"), &[("value", "number"), ("minValue", "number"), ("maxValue", "number"), ("wholeNumbers", "boolean"), ("interactable", "boolean"), ("onValueChanged", "any")]),
+        ("UnityEngine.UI.Toggle", Some("UnityEngine.Component"), &[("isOn", "boolean"), ("interactable", "boolean"), ("onValueChanged", "any")]),
+        ("UnityEngine.UI.ScrollRect", Some("UnityEngine.Component"), &[("content", "CS.UnityEngine.RectTransform"), ("viewport", "CS.UnityEngine.RectTransform"), ("horizontalNormalizedPosition", "number"), ("verticalNormalizedPosition", "number"), ("normalizedPosition", "CS.UnityEngine.Vector2"), ("onValueChanged", "any")]),
+        ("UnityEngine.UI.RawImage", Some("UnityEngine.Component"), &[("texture", "CS.UnityEngine.Texture"), ("color", "CS.UnityEngine.Color")]),
+        ("UnityEngine.UI.InputField", Some("UnityEngine.Component"), &[("text", "string"), ("interactable", "boolean"), ("onValueChanged", "any"), ("onEndEdit", "any")]),
+        ("UnityEngine.UI.LayoutElement", Some("UnityEngine.Component"), &[("minWidth", "number"), ("minHeight", "number"), ("preferredWidth", "number"), ("preferredHeight", "number"), ("ignoreLayout", "boolean")]),
+        ("TMPro.TMP_Text", Some("UnityEngine.Component"), &[("text", "string"), ("color", "CS.UnityEngine.Color"), ("fontSize", "number")]),
+        ("TMPro.TextMeshProUGUI", Some("TMPro.TMP_Text"), &[("text", "string"), ("color", "CS.UnityEngine.Color"), ("fontSize", "number")]),
+        ("TMPro.TextMeshPro", Some("TMPro.TMP_Text"), &[("text", "string"), ("color", "CS.UnityEngine.Color"), ("fontSize", "number")]),
+        ("TMPro.TMP_InputField", Some("UnityEngine.Component"), &[("text", "string"), ("interactable", "boolean"), ("onValueChanged", "any"), ("onEndEdit", "any")]),
+    ];
+
+    for (full_name, base, fields) in builtins {
+        if types.contains_key(*full_name) {
+            continue;
+        }
+        // Avoid duplicating classes already emitted by `CORE_UNITY_FALLBACK_STUBS`
+        if emit_core_fallback && CORE_UNITY_FALLBACK_TYPE_NAMES.contains(full_name) {
+            continue;
+        }
+        // Only inject if referenced by Lua/Prefab OR part of core UI controls
+        let is_core_ui = matches!(
+            *full_name,
+            "UnityEngine.Coroutine"
+                | "UnityEngine.Canvas"
+                | "UnityEngine.CanvasGroup"
+                | "UnityEngine.UI.Slider"
+                | "UnityEngine.UI.Toggle"
+                | "UnityEngine.UI.ScrollRect"
+                | "UnityEngine.UI.RawImage"
+                | "UnityEngine.UI.InputField"
+                | "TMPro.TextMeshProUGUI"
+                | "TMPro.TextMeshPro"
+        );
+        if !is_core_ui && !referenced.contains(*full_name) {
+            continue;
+        }
+        let mut meta = CsTypeMeta {
+            full_name: (*full_name).to_string(),
+            base_type: base.map(str::to_string),
+            is_xlua_wrapped: true,
+            ..Default::default()
+        };
+        for (fname, fty) in *fields {
+            meta.fields.insert((*fname).to_string(), (*fty).to_string());
+        }
+        types.insert((*full_name).to_string(), meta);
+    }
+}
+
 fn render_unity_xlua_meta(
     types: &BTreeMap<String, &CsTypeMeta>,
     cs_globals: &CsLuaGlobalCollector,
+    known_lua_classes: &BTreeSet<String>,
     emit_core_fallback: bool,
 ) -> String {
     let mut out = String::new();
@@ -1422,6 +1597,41 @@ fn render_unity_xlua_meta(
         out.push('\n');
     }
 
+    // Emit `CS.`-free doc aliases (`---@alias UnityEngine.RectTransform CS.UnityEngine.RectTransform`)
+    // so existing EmmyLua annotations (`---@field x UnityEngine.RectTransform`, `---@type Engine.Lib.AppVersion`,
+    // `---@field TxtState CustomText`) resolve cleanly with ZERO `undefined-doc-name` yellow squigglies!
+    let mut alias_names: BTreeSet<String> = types.keys().cloned().collect();
+    if emit_core_fallback {
+        for core_ty in CORE_UNITY_FALLBACK_TYPE_NAMES {
+            alias_names.insert((*core_ty).to_string());
+        }
+    }
+    alias_names.insert("System.Type".to_string());
+    alias_names.insert("System.Collections.IEnumerator".to_string());
+
+    let mut emitted_aliases = false;
+    for full_name in &alias_names {
+        let is_single_segment = !full_name.contains('.');
+        if is_single_segment
+            && (known_lua_classes.contains(full_name)
+                || is_lua_builtin_or_reserved_global(full_name)
+                || is_lua_keyword(full_name)
+                || is_lua_primitive_type_name(full_name))
+        {
+            continue;
+        }
+        if !emitted_aliases {
+            out.push_str("-- ============================================================\n");
+            out.push_str("-- Non-CS Doc Type Aliases (for ---@type / ---@field UnityEngine.*)\n");
+            out.push_str("-- ============================================================\n");
+            emitted_aliases = true;
+        }
+        out.push_str(&format!("---@alias {} CS.{}\n", full_name, full_name));
+    }
+    if emitted_aliases {
+        out.push('\n');
+    }
+
     out
 }
 
@@ -1462,6 +1672,9 @@ fn emit_cs_methods(
 ) {
     let sep = if is_static { "." } else { ":" };
     for (mname, overloads) in methods {
+        if is_lua_keyword(mname) {
+            continue;
+        }
         let Some(primary) = overloads.first() else {
             continue;
         };
@@ -2228,6 +2441,63 @@ pub fn is_valid_ident(s: &str) -> bool {
             .unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
+
+fn is_lua_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "and"
+            | "break"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "goto"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
+}
+
+fn is_lua_primitive_type_name(s: &str) -> bool {
+    matches!(
+        s,
+        "any" | "unknown" | "boolean" | "number" | "integer" | "string" | "table" | "thread"
+            | "userdata" | "lightuserdata" | "void" | "self"
+    )
+}
+
+const CORE_UNITY_FALLBACK_TYPE_NAMES: &[&str] = &[
+    "UnityEngine.Object",
+    "UnityEngine.Vector2",
+    "UnityEngine.Vector3",
+    "UnityEngine.Quaternion",
+    "UnityEngine.Color",
+    "UnityEngine.Component",
+    "UnityEngine.Transform",
+    "UnityEngine.RectTransform",
+    "UnityEngine.GameObject",
+    "UnityEngine.MonoBehaviour",
+    "UnityEngine.ScriptableObject",
+    "UnityEngine.Time",
+    "UnityEngine.Debug",
+    "UnityEngine.Application",
+    "UnityEngine.UI.Button",
+    "UnityEngine.UI.Text",
+    "UnityEngine.UI.Image",
+    "TMPro.TMP_Text",
+];
 
 const XLUA_BUILTIN_GLOBAL_STUB: &str = r#"---@class xlua
 ---@field [string] any

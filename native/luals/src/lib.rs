@@ -24,7 +24,7 @@ use crate::meta_cache::{
     hash_string_set, output_file_exists,
 };
 use crate::oop_synth::{OopSynthConfig, OopSynthReport, synthesize_workspace_oop_incremental};
-use crate::prefab_scan::{PrefabScanReport, scan_unity_prefabs};
+use crate::prefab_scan::{PrefabScanReport, scan_unity_prefabs_with_classes};
 use crate::project_detect::{
     ProjectDetectionReport, build_recommended_emmyrc, detect_project, find_enclosing_unity_root,
 };
@@ -34,7 +34,7 @@ use crate::source_index::SourceIndex;
 use crate::static_infer::{StaticInferReport, run_static_parameter_inference_incremental};
 use crate::string_rules::{StringRulesReport, load_workspace_rules, synthesize_string_rules};
 use crate::unity_scan::{
-    UnityScanReport, collect_lua_referenced_cs_prefixes, scan_unity_xlua_with_index,
+    UnityScanReport, collect_lua_referenced_cs_prefixes, scan_unity_xlua_with_context,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,11 +184,16 @@ pub fn sync_workspace_metadata_with_options(
             &fps.lua_file_stamps,
             &mut lfc.oop_files,
         )?;
-        let classes: BTreeSet<String> = rep
+        let mut classes: BTreeSet<String> = rep
             .synthesized_classes
             .iter()
             .map(|c| c.name.clone())
             .collect();
+        for sym in sub_index.symbols.keys() {
+            if !sym.contains('.') && !sym.contains(':') {
+                classes.insert(sym.clone());
+            }
+        }
         (rep, sub_index, classes)
     };
     source_index.merge_from(&oop_index);
@@ -198,13 +203,63 @@ pub fn sync_workspace_metadata_with_options(
     next_cache.oop_index = oop_index;
     next_cache.known_class_names = known_class_names.clone();
 
-    // 2. Unity + xLua (.NET DLL + .cs XML docs & source locations + *Wrap.cs + Prefab YAML)
+    // 2. Unity + xLua: run Prefab YAML + LuaOutlet scanner FIRST so all `ComponentType`
+    //    references from `LuaOutlet` (`TMPro.TextMeshProUGUI`, `UnityEngine.UI.Slider`,
+    //    `CustomText`, etc.) feed directly into `unity_scan`!
     let is_unity_mode = force_unity || detection.is_unity_project || detection.has_xlua;
     let unity_root_path = detection
         .unity_root
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root.to_path_buf());
+
+    let mut prefabs_fp_h = FnvHasher::new();
+    prefabs_fp_h.write_u64(fps.prefabs_fp);
+    for (cls, fset) in &oop.explicit_class_fields {
+        prefabs_fp_h.write_str(cls);
+        prefabs_fp_h.write_u64(hash_string_set(fset));
+    }
+    let effective_prefabs_fp = prefabs_fp_h.finish();
+
+    let (prefabs, prefabs_index) = if is_unity_mode {
+        if let Some(ref c) = prev_cache
+            && c.prefabs_fp == effective_prefabs_fp
+            && let Some(ref cached_prefabs) = c.prefabs
+            && output_file_exists(&cached_prefabs.output_file)
+        {
+            cache_hits.push("prefabs".to_string());
+            let mut rep = cached_prefabs.clone();
+            rep.changed = false;
+            (Some(rep), c.prefabs_index.clone())
+        } else {
+            any_recomputed = true;
+            let mut sub_index = SourceIndex::default();
+            let rep = scan_unity_prefabs_with_classes(
+                workspace_root,
+                &unity_root_path,
+                out_dir,
+                &known_class_names,
+                &oop.explicit_class_fields,
+                &mut sub_index,
+            )?;
+            (Some(rep), sub_index)
+        }
+    } else {
+        (None, SourceIndex::default())
+    };
+    source_index.merge_from(&prefabs_index);
+    next_cache.prefabs_fp = effective_prefabs_fp;
+    next_cache.prefabs = prefabs.clone();
+    next_cache.prefabs_index = prefabs_index;
+
+    let prefab_cs_refs: BTreeSet<String> = prefabs
+        .as_ref()
+        .map(|p| p.referenced_cs_types.clone())
+        .unwrap_or_default();
+    let mut unity_fp_h = FnvHasher::new();
+    unity_fp_h.write_u64(fps.unity_fp);
+    unity_fp_h.write_u64(hash_string_set(&prefab_cs_refs));
+    let effective_unity_fp = unity_fp_h.finish();
 
     let mut new_cs_prefixes_found = false;
     let mut cached_cs_prefixes = prev_cache
@@ -229,7 +284,7 @@ pub fn sync_workspace_metadata_with_options(
     let (unity, unity_index) = if is_unity_mode {
         if let Some(ref c) = prev_cache
             && !new_cs_prefixes_found
-            && c.unity_fp == fps.unity_fp
+            && c.unity_fp == effective_unity_fp
             && let Some(ref cached_unity) = c.unity
             && output_file_exists(&cached_unity.output_file)
         {
@@ -241,11 +296,13 @@ pub fn sync_workspace_metadata_with_options(
             any_recomputed = true;
             cached_cs_prefixes = collect_lua_referenced_cs_prefixes(workspace_root);
             let mut sub_index = SourceIndex::default();
-            let rep = scan_unity_xlua_with_index(
+            let rep = scan_unity_xlua_with_context(
                 workspace_root,
                 &unity_root_path,
                 out_dir,
                 detection.unity_version.as_deref(),
+                &prefab_cs_refs,
+                &known_class_names,
                 &mut sub_index,
             )?;
             (Some(rep), sub_index)
@@ -255,34 +312,9 @@ pub fn sync_workspace_metadata_with_options(
     };
     source_index.merge_from(&unity_index);
     next_cache.lua_cs_prefixes = cached_cs_prefixes;
-    next_cache.unity_fp = fps.unity_fp;
+    next_cache.unity_fp = effective_unity_fp;
     next_cache.unity = unity.clone();
     next_cache.unity_index = unity_index;
-
-    let (prefabs, prefabs_index) = if is_unity_mode {
-        if let Some(ref c) = prev_cache
-            && c.prefabs_fp == fps.prefabs_fp
-            && let Some(ref cached_prefabs) = c.prefabs
-            && output_file_exists(&cached_prefabs.output_file)
-        {
-            cache_hits.push("prefabs".to_string());
-            let mut rep = cached_prefabs.clone();
-            rep.changed = false;
-            (Some(rep), c.prefabs_index.clone())
-        } else {
-            any_recomputed = true;
-            let mut sub_index = SourceIndex::default();
-            let rep =
-                scan_unity_prefabs(workspace_root, &unity_root_path, out_dir, &mut sub_index)?;
-            (Some(rep), sub_index)
-        }
-    } else {
-        (None, SourceIndex::default())
-    };
-    source_index.merge_from(&prefabs_index);
-    next_cache.prefabs_fp = fps.prefabs_fp;
-    next_cache.prefabs = prefabs.clone();
-    next_cache.prefabs_index = prefabs_index;
 
     // 3. Offline Protocol (.proto / .sproto) & Config Table (Lua / JSON / CSV) indexers
     let (protos, protos_index) = if let Some(ref c) = prev_cache
