@@ -1,5 +1,6 @@
 package com.tang.intellij.lua.lsp
 
+import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -48,6 +49,7 @@ import java.nio.file.Paths
  */
 object LuaLspCodeLensShowReferencesHelper {
     private val log = Logger.getInstance(LuaLspCodeLensShowReferencesHelper::class.java)
+    private val localGson = Gson()
 
     private val SHOW_REFERENCES_COMMANDS = setOf(
         "editor.action.showReferences",
@@ -77,6 +79,12 @@ object LuaLspCodeLensShowReferencesHelper {
         val precomputedLocations = parsedRawLocations?.let { locs ->
             filterAndDeduplicateLocations(locs, originFile, originPos, command.title)
         }
+
+        log.info(
+            "CodeLens '${command.title}' (${command.command}) at ${originFile.name}:${originPos.line}:${originPos.character} -> " +
+                "rawArgs=${args.size} (${args.joinToString { it?.javaClass?.name ?: "null" }}), " +
+                "parsedRaw=${parsedRawLocations?.size ?: -1}, precomputed=${precomputedLocations?.size ?: -1}"
+        )
 
         val (symbolName, originDocStamp) = ReadAction.compute<Pair<String, Long>, RuntimeException> {
             val doc = FileDocumentManager.getInstance().getDocument(originFile)
@@ -192,100 +200,120 @@ object LuaLspCodeLensShowReferencesHelper {
         return ch.isLetterOrDigit() || ch == '_'
     }
 
-    private fun parsePosition(raw: Any?): Position? {
-        return when (raw) {
-            is Position -> raw
-            is JsonObject -> {
-                val line = raw.get("line")?.asInt ?: return null
-                val character = raw.get("character")?.asInt ?: 0
-                Position(line, character)
+    /**
+     * Converts any LSP command argument into our plugin's `com.google.gson.JsonElement`.
+     * Crucial because IntelliJ's `intellij.libraries.eclipse.lsp4j` deserializes `Command.arguments`
+     * with the platform's `intellij.libraries.gson` classloader, which is distinct from our
+     * bundled `gson-2.8.6.jar` classloader (so direct `is JsonObject` / `is JsonArray` checks fail!).
+     */
+    private fun normalizeToJsonElement(raw: Any?): JsonElement? {
+        if (raw == null) return null
+        if (raw is JsonElement) return raw
+        if (raw is String) return JsonPrimitive(raw)
+        if (raw is Number) return JsonPrimitive(raw)
+        if (raw is Boolean) return JsonPrimitive(raw)
+        val className = raw.javaClass.name
+        if (className.startsWith("com.google.gson.Json")) {
+            return try {
+                localGson.fromJson(raw.toString(), JsonElement::class.java)
+            } catch (_: Throwable) {
+                null
             }
-            is Map<*, *> -> {
-                val line = asInt(raw["line"]) ?: return null
-                val character = asInt(raw["character"]) ?: 0
-                Position(line, character)
-            }
-            else -> null
         }
+        return try {
+            localGson.toJsonTree(raw)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun parsePosition(raw: Any?): Position? {
+        if (raw is Position) return raw
+        if (raw is Map<*, *>) {
+            val line = asInt(raw["line"]) ?: return null
+            val character = asInt(raw["character"]) ?: 0
+            return Position(line, character)
+        }
+        val json = normalizeToJsonElement(raw)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val line = asInt(json.get("line")) ?: return null
+        val character = asInt(json.get("character")) ?: 0
+        return Position(line, character)
     }
 
     private fun parseRange(raw: Any?): Range? {
-        return when (raw) {
-            is Range -> raw
-            is JsonObject -> {
-                val start = parsePosition(raw.get("start")) ?: return null
-                val end = parsePosition(raw.get("end")) ?: start
-                Range(start, end)
-            }
-            is Map<*, *> -> {
-                val start = parsePosition(raw["start"]) ?: return null
-                val end = parsePosition(raw["end"]) ?: start
-                Range(start, end)
-            }
-            else -> null
+        if (raw is Range) return raw
+        if (raw is Map<*, *>) {
+            val start = parsePosition(raw["start"]) ?: return null
+            val end = parsePosition(raw["end"]) ?: start
+            return Range(start, end)
         }
+        val json = normalizeToJsonElement(raw)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val start = parsePosition(json.get("start")) ?: return null
+        val end = parsePosition(json.get("end")) ?: start
+        return Range(start, end)
     }
 
     private fun parseLocations(client: LspClient, raw: Any?): List<LspReferenceLocation>? {
-        val items: List<Any?> = when (raw) {
-            is JsonArray -> raw.map { it }
-            is List<*> -> raw
-            else -> return null
-        }
-        val result = ArrayList<LspReferenceLocation>(items.size)
-        for (item in items) {
-            when (item) {
-                is Location -> {
-                    val vf = resolveUriToVirtualFile(client, item.uri) ?: continue
-                    val start = item.range?.start ?: Position(0, 0)
-                    val end = item.range?.end ?: start
-                    result.add(LspReferenceLocation(vf, start.line, start.character, end.line, end.character))
-                }
-                is JsonObject -> {
-                    val uri = asString(item.get("uri")) ?: continue
-                    val vf = resolveUriToVirtualFile(client, uri) ?: continue
-                    val range = parseRange(item.get("range")) ?: continue
-                    result.add(
-                        LspReferenceLocation(
-                            vf,
-                            range.start.line,
-                            range.start.character,
-                            range.end.line,
-                            range.end.character
-                        )
-                    )
-                }
-                is Map<*, *> -> {
-                    val uri = asString(item["uri"]) ?: continue
-                    val vf = resolveUriToVirtualFile(client, uri) ?: continue
-                    val range = parseRange(item["range"]) ?: continue
-                    result.add(
-                        LspReferenceLocation(
-                            vf,
-                            range.start.line,
-                            range.start.character,
-                            range.end.line,
-                            range.end.character
-                        )
-                    )
-                }
+        val result = mutableListOf<LspReferenceLocation>()
+        if (raw is List<*>) {
+            for (item in raw) {
+                parseSingleLocation(client, item)?.let(result::add)
             }
+            return result
+        }
+        val array = normalizeToJsonElement(raw)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        for (item in array) {
+            parseSingleLocation(client, item)?.let(result::add)
         }
         return result
     }
 
-    private fun asString(raw: Any?): String? = when (raw) {
-        is String -> raw
-        is JsonPrimitive -> if (raw.isString) raw.asString else raw.toString()
-        is JsonElement -> if (raw.isJsonPrimitive) raw.asString else null
-        else -> null
+    private fun parseSingleLocation(client: LspClient, item: Any?): LspReferenceLocation? {
+        if (item == null) return null
+        if (item is Location) {
+            val vf = resolveUriToVirtualFile(client, item.uri) ?: return null
+            val start = item.range?.start ?: Position(0, 0)
+            val end = item.range?.end ?: start
+            return LspReferenceLocation(vf, start.line, start.character, end.line, end.character)
+        }
+        if (item is Map<*, *>) {
+            val uri = asString(item["uri"]) ?: return null
+            val vf = resolveUriToVirtualFile(client, uri) ?: return null
+            val range = parseRange(item["range"]) ?: return null
+            return LspReferenceLocation(
+                vf,
+                range.start.line,
+                range.start.character,
+                range.end.line,
+                range.end.character
+            )
+        }
+        val obj = normalizeToJsonElement(item)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val uri = asString(obj.get("uri")) ?: return null
+        val vf = resolveUriToVirtualFile(client, uri) ?: return null
+        val range = parseRange(obj.get("range")) ?: return null
+        return LspReferenceLocation(
+            vf,
+            range.start.line,
+            range.start.character,
+            range.end.line,
+            range.end.character
+        )
     }
 
-    private fun asInt(raw: Any?): Int? = when (raw) {
-        is Number -> raw.toInt()
-        is JsonPrimitive -> if (raw.isNumber) raw.asInt else raw.asString.toIntOrNull()
-        is String -> raw.toIntOrNull()
-        else -> null
+    private fun asString(raw: Any?): String? {
+        if (raw is String) return raw
+        val json = normalizeToJsonElement(raw) ?: return null
+        return if (json.isJsonPrimitive) json.asString else null
+    }
+
+    private fun asInt(raw: Any?): Int? {
+        if (raw is Number) return raw.toInt()
+        if (raw is String) return raw.toIntOrNull()
+        val json = normalizeToJsonElement(raw) ?: return null
+        if (!json.isJsonPrimitive) return null
+        val prim = json.asJsonPrimitive
+        return if (prim.isNumber) prim.asInt else prim.asString.toIntOrNull()
     }
 
     internal fun resolveUriToVirtualFile(client: LspClient, uri: String?): VirtualFile? {
@@ -295,8 +323,12 @@ object LuaLspCodeLensShowReferencesHelper {
             val parsed = URI(uri)
             if (parsed.scheme == "file") {
                 val nioPath = Paths.get(parsed)
-                LocalFileSystem.getInstance().findFileByNioFile(nioPath)
-                    ?: LocalFileSystem.getInstance().refreshAndFindFileByNioFile(nioPath)
+                val lfs = LocalFileSystem.getInstance()
+                lfs.findFileByNioFile(nioPath) ?: if (!ApplicationManager.getApplication().isReadAccessAllowed) {
+                    lfs.refreshAndFindFileByNioFile(nioPath)
+                } else {
+                    null
+                }
             } else {
                 null
             }
@@ -373,6 +405,8 @@ class LuaLspCodeLensSearchTarget(
 }
 
 class LuaLspCodeLensUsageSearcher : UsageSearcher {
+    private val log = Logger.getInstance(LuaLspCodeLensUsageSearcher::class.java)
+
     override fun collectSearchRequest(parameters: UsageSearchParameters): Query<out Usage>? {
         val target = parameters.target as? LuaLspCodeLensSearchTarget ?: return null
         return object : AbstractQuery<Usage>() {
@@ -400,9 +434,13 @@ class LuaLspCodeLensUsageSearcher : UsageSearcher {
                     )
                 }
 
-                if (locations.isEmpty()) return true
+                if (locations.isEmpty()) {
+                    log.info("LuaLspCodeLensUsageSearcher: 0 locations for '${target.symbolName}' (${target.originFile.name}:${target.originLine}:${target.originCharacter})")
+                    return true
+                }
 
-                return ReadAction.compute<Boolean, RuntimeException> {
+                var emitted = 0
+                val completed = ReadAction.compute<Boolean, RuntimeException> {
                     val psiManager = PsiManager.getInstance(project)
                     val docManager = FileDocumentManager.getInstance()
                     for (loc in locations) {
@@ -410,12 +448,15 @@ class LuaLspCodeLensUsageSearcher : UsageSearcher {
                         val psiFile = psiManager.findFile(loc.file) ?: continue
                         val doc = docManager.getDocument(loc.file) ?: continue
                         val range = LuaLspCodeLensShowReferencesHelper.toSafeTextRange(doc, loc) ?: continue
+                        emitted++
                         if (!consumer.process(PsiUsage.textUsage(psiFile, range))) {
                             return@compute false
                         }
                     }
                     true
                 }
+                log.info("LuaLspCodeLensUsageSearcher: emitted $emitted/${locations.size} usages for '${target.symbolName}'")
+                return completed
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.tang.intellij.lua.lsp
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -155,8 +156,12 @@ class EmmyLuaLspBridgeImpl : LuaLspLifecycleBridge {
             val parsed = URI(uri)
             if (parsed.scheme == "file") {
                 val nioPath = Paths.get(parsed)
-                LocalFileSystem.getInstance().findFileByNioFile(nioPath)
-                    ?: LocalFileSystem.getInstance().refreshAndFindFileByNioFile(nioPath)
+                val lfs = LocalFileSystem.getInstance()
+                lfs.findFileByNioFile(nioPath) ?: if (!ApplicationManager.getApplication().isReadAccessAllowed) {
+                    lfs.refreshAndFindFileByNioFile(nioPath)
+                } else {
+                    null
+                }
             } else {
                 null
             }
