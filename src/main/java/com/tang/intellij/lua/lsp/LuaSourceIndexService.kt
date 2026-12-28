@@ -123,7 +123,7 @@ class LuaSourceIndexService(private val project: Project) {
     fun extractEmmySourceMarker(stubFile: VirtualFile, zeroBasedLine: Int): IndexedSourceLocation? {
         val doc = FileDocumentManager.getInstance().getDocument(stubFile)
         val lines: List<String> = if (doc != null) {
-            val start = (zeroBasedLine - 6).coerceAtLeast(0)
+            val start = (zeroBasedLine - 16).coerceAtLeast(0)
             val end = (zeroBasedLine + 1).coerceAtMost((doc.lineCount - 1).coerceAtLeast(0))
             (start..end).map { ln ->
                 val s = doc.getLineStartOffset(ln)
@@ -133,7 +133,7 @@ class LuaSourceIndexService(private val project: Project) {
         } else {
             try {
                 val all = String(stubFile.contentsToByteArray(), StandardCharsets.UTF_8).lines()
-                val start = (zeroBasedLine - 6).coerceAtLeast(0)
+                val start = (zeroBasedLine - 16).coerceAtLeast(0)
                 val end = (zeroBasedLine + 1).coerceAtMost((all.size - 1).coerceAtLeast(0))
                 if (all.isEmpty()) emptyList() else all.subList(start, end + 1)
             } catch (_: Throwable) {

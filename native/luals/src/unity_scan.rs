@@ -20,10 +20,144 @@ pub struct UnityScanReport {
     pub scanned_dlls: usize,
     pub extracted_types: usize,
     pub cs_source_locations: usize,
+    #[serde(default)]
+    pub cs_lua_globals: usize,
     pub emitted_core_unity_fallback: bool,
     pub unity_managed_dir: Option<String>,
     pub output_file: Option<String>,
     pub changed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CsLuaGlobal {
+    pub name: String,
+    pub lua_type: String,
+    pub doc: Option<String>,
+    pub source_loc: SourceLocation,
+}
+
+#[derive(Debug, Clone)]
+struct DeferredConstGlobalSet {
+    const_expr: String,
+    enclosing_class: Option<String>,
+    lua_type: String,
+    doc: Option<String>,
+    source_loc: SourceLocation,
+}
+
+#[derive(Debug, Clone)]
+struct CsGlobalWrapperMethod {
+    class_short: String,
+    method_name: String,
+    key_param_idx: usize,
+    val_param_idx: Option<usize>,
+    default_lua_type: String,
+}
+
+#[derive(Debug, Default)]
+struct CsLuaGlobalCollector {
+    globals: BTreeMap<String, CsLuaGlobal>,
+    dotted_globals: BTreeMap<String, CsLuaGlobal>,
+    string_consts: BTreeMap<String, (String, SourceLocation, Option<String>)>,
+    deferred_const_sets: Vec<DeferredConstGlobalSet>,
+    wrappers: Vec<CsGlobalWrapperMethod>,
+    add_buildins: BTreeMap<String, SourceLocation>,
+}
+
+impl CsLuaGlobalCollector {
+    fn insert_global(&mut self, entry: CsLuaGlobal) {
+        if !is_valid_ident(&entry.name) || is_lua_builtin_or_reserved_global(&entry.name) {
+            return;
+        }
+        match self.globals.get_mut(&entry.name) {
+            Some(existing) => {
+                // Upgrade `any` to a more specific type if another injection site specifies one
+                if existing.lua_type == "any" && entry.lua_type != "any" {
+                    existing.lua_type = entry.lua_type;
+                }
+                if existing.doc.is_none() && entry.doc.is_some() {
+                    existing.doc = entry.doc;
+                }
+            }
+            None => {
+                self.globals.insert(entry.name.clone(), entry);
+            }
+        }
+    }
+
+    fn insert_dotted_global(&mut self, path: String, lua_type: String, doc: Option<String>, source_loc: SourceLocation) {
+        let parts: Vec<&str> = path.split('.').collect();
+        if parts.is_empty() || !parts.iter().all(|p| is_valid_ident(p)) {
+            return;
+        }
+        if parts.len() == 1 {
+            self.insert_global(CsLuaGlobal {
+                name: parts[0].to_string(),
+                lua_type,
+                doc,
+                source_loc,
+            });
+            return;
+        }
+        if is_lua_builtin_or_reserved_global(parts[0]) {
+            return;
+        }
+        self.dotted_globals
+            .entry(path.clone())
+            .or_insert(CsLuaGlobal {
+                name: path,
+                lua_type,
+                doc,
+                source_loc,
+            });
+    }
+
+    fn resolve_string_const(
+        &self,
+        expr: &str,
+        enclosing_class: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let cleaned = expr.trim();
+        if let Some((val, _, doc)) = self.string_consts.get(cleaned) {
+            return Some((val.clone(), doc.clone()));
+        }
+        if let Some(cls) = enclosing_class {
+            let qualified = format!("{}.{}", cls, cleaned);
+            if let Some((val, _, doc)) = self.string_consts.get(&qualified) {
+                return Some((val.clone(), doc.clone()));
+            }
+        }
+        // Fallback: match `<ShortClass>.<Const>` suffix if caller wrote `Namespace.Class.Const`
+        let parts: Vec<&str> = cleaned.split('.').collect();
+        if parts.len() >= 2 {
+            let short_key = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if let Some((val, _, doc)) = self.string_consts.get(&short_key) {
+                return Some((val.clone(), doc.clone()));
+            }
+        }
+        None
+    }
+
+    fn finalize_deferred_const_sets(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_const_sets);
+        for item in pending {
+            if let Some((resolved_name, const_doc)) =
+                self.resolve_string_const(&item.const_expr, item.enclosing_class.as_deref())
+            {
+                let doc = item.doc.or(const_doc);
+                if resolved_name.contains('.') {
+                    self.insert_dotted_global(resolved_name, item.lua_type, doc, item.source_loc);
+                } else {
+                    self.insert_global(CsLuaGlobal {
+                        name: resolved_name,
+                        lua_type: item.lua_type,
+                        doc,
+                        source_loc: item.source_loc,
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +239,12 @@ pub fn scan_unity_xlua_with_index(
     // 2. Scan `.cs` source files & xLua `*Wrap.cs` files to:
     //    (a) attach exact `Assets/.../*.cs:<line>` (or `../../Assets/.../*.cs:<line>`) source locations!
     //    (b) populate project C# types even before Unity has compiled Library/ScriptAssemblies/*.dll!
+    //    (c) extract C# -> Lua global variable injections (`Global.Set`, `xlua_setglobal`,
+    //        `SetGlobal`, `AddBuildin`, `Global["..."] =`, and discovered wrapper helpers like `SyncToLua`)!
     let mut scanned_cs_files = 0usize;
     let mut scanned_wrap_files = 0usize;
+    let mut cs_globals = CsLuaGlobalCollector::default();
+    let mut cs_source_paths: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     for entry in WalkDir::new(scan_root)
         .into_iter()
@@ -133,11 +271,21 @@ pub fn scan_unity_xlua_with_index(
             parse_xlua_wrap_file(&content, &mut types);
         } else {
             scanned_cs_files += 1;
-            parse_cs_source_file(&content, &rel, &mut types);
+            parse_cs_source_file(&content, &rel, &mut types, &mut cs_globals);
+            if !(rel.contains("/Editor/") || rel.starts_with("Editor/")) {
+                cs_source_paths.push((path.to_path_buf(), rel));
+            }
         }
     }
 
-    // 3. Register EVERY C# type/method/field with a real `.cs` source location in `SourceIndex`
+    // Pass 2: resolve constant-key `Global.Set(MY_CONST, ...)` and any discovered C# helper
+    // wrappers (e.g. `DeviceABTest.SyncToLua(DeviceABTest.StartupHideSplashImageLuaKey, group)`)
+    cs_globals.finalize_deferred_const_sets();
+    if !cs_globals.wrappers.is_empty() {
+        resolve_wrapper_global_calls(&cs_source_paths, &mut cs_globals);
+    }
+
+    // 3. Register EVERY C# type/method/field and C#-injected Lua global in `SourceIndex`
     let mut cs_source_locations = 0usize;
     for meta in types.values() {
         let cs_class = format!("CS.{}", meta.full_name);
@@ -164,6 +312,22 @@ pub fn scan_unity_xlua_with_index(
         }
     }
 
+    for g in cs_globals.globals.values() {
+        source_index.register_symbol(&g.name, g.source_loc.clone());
+        cs_source_locations += 1;
+    }
+    for g in cs_globals.dotted_globals.values() {
+        source_index.register_symbol(&g.name, g.source_loc.clone());
+        cs_source_locations += 1;
+    }
+    for (bname, bloc) in &cs_globals.add_buildins {
+        source_index.register_symbol(bname, bloc.clone());
+        cs_source_locations += 1;
+    }
+
+    let cs_lua_globals_count =
+        cs_globals.globals.len() + cs_globals.dotted_globals.len() + cs_globals.add_buildins.len();
+
     let editor_api_exists = has_editor_exported_unity_api(workspace_root);
     let dll_has_unity_core = types.contains_key("UnityEngine.GameObject");
     let emit_core_fallback = !editor_api_exists && !dll_has_unity_core;
@@ -172,7 +336,7 @@ pub fn scan_unity_xlua_with_index(
     // xLua-wrapped types, and core UnityEngine/UI/TMPro types so `unity_xlua_scan.d.lua`
     // stays lean and fast for LSP startup indexing while `source_index.json` covers 100%!
     let emitted_types = filter_emitted_cs_types(&types, &referenced_cs_prefixes);
-    let rendered = render_unity_xlua_meta(&emitted_types, emit_core_fallback);
+    let rendered = render_unity_xlua_meta(&emitted_types, &cs_globals, emit_core_fallback);
 
     fs::create_dir_all(out_dir)?;
     let out_file = out_dir.join("unity_xlua_scan.d.lua");
@@ -184,6 +348,7 @@ pub fn scan_unity_xlua_with_index(
         scanned_dlls: dll_stats.scanned_dlls,
         extracted_types: emitted_types.len(),
         cs_source_locations,
+        cs_lua_globals: cs_lua_globals_count,
         emitted_core_unity_fallback: emit_core_fallback,
         unity_managed_dir: dll_stats.unity_managed_dir,
         output_file: Some(out_file.to_string_lossy().to_string()),
@@ -381,26 +546,50 @@ fn parse_xlua_wrap_file(content: &str, types: &mut BTreeMap<String, CsTypeMeta>)
 
 /// Scans project C# scripts to record exact `file:line` source locations for Go-To-Definition,
 /// extract C# XML doc comments (`/// <summary>`, `<param>`, `<returns>`) for Lua hover docs,
+/// extract C# -> Lua global variable injections (`Global.Set`, `xlua_setglobal`, `AddBuildin`, etc.),
 /// AND extract member signatures even when DLLs haven't been compiled yet.
-fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<String, CsTypeMeta>) {
+fn parse_cs_source_file(
+    content: &str,
+    rel_path: &str,
+    types: &mut BTreeMap<String, CsTypeMeta>,
+    cs_globals: &mut CsLuaGlobalCollector,
+) {
     let mut current_namespace = String::new();
     let mut current_type: Option<String> = None;
+    let mut current_type_short: Option<String> = None;
     let mut type_brace_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
     let mut pending_xlua_attr = false;
     let mut pending_xml_doc_lines: Vec<String> = Vec::new();
+    let mut pending_plain_comment_lines: Vec<String> = Vec::new();
+    let mut active_method: Option<(String, Vec<(String, String)>, i32)> = None;
     let is_editor_script = rel_path.contains("/Editor/") || rel_path.starts_with("Editor/");
     if is_editor_script {
         return;
     }
 
-    for (line_idx, raw_line) in content.lines().enumerate() {
+    let all_lines: Vec<&str> = content.lines().collect();
+
+    for (line_idx, &raw_line) in all_lines.iter().enumerate() {
         let line_no = line_idx + 1;
         let trimmed_raw = raw_line.trim();
 
         // Capture C# XML documentation comments (`/// ...`) directly preceding declarations
         if let Some(doc_rest) = trimmed_raw.strip_prefix("///") {
             pending_xml_doc_lines.push(doc_rest.trim().to_string());
+            pending_plain_comment_lines.clear();
+            continue;
+        }
+
+        // Capture plain `// ...` comments directly preceding statements (e.g., before `Global.Set(...)`)
+        if let Some(comment_rest) = trimmed_raw.strip_prefix("//") {
+            let text = comment_rest.trim();
+            if !text.is_empty() {
+                if pending_plain_comment_lines.len() >= 3 {
+                    pending_plain_comment_lines.remove(0);
+                }
+                pending_plain_comment_lines.push(text.to_string());
+            }
             continue;
         }
 
@@ -409,6 +598,7 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
             if !pending_xlua_attr {
                 pending_xml_doc_lines.clear();
             }
+            pending_plain_comment_lines.clear();
             continue;
         }
 
@@ -426,10 +616,60 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
             continue;
         }
 
-        let line = strip_line_comment(raw_line).trim();
+        let (code_part, trailing_comment) = split_cs_code_and_comment(raw_line);
+        let line = code_part.trim();
         if line.is_empty() {
             continue;
         }
+
+        let stmt_doc = trailing_comment
+            .map(|c| c.to_string())
+            .or_else(|| {
+                if pending_plain_comment_lines.is_empty() {
+                    None
+                } else {
+                    Some(pending_plain_comment_lines.join("\n"))
+                }
+            });
+
+        // Extract `const string` / `static readonly string` constants for Pass-2 indirect key resolution
+        if line.contains("const string ") || line.contains("readonly string ") {
+            if let Some((const_name, const_val)) = parse_cs_string_const(line) {
+                let loc = SourceLocation::new(rel_path, line_no, "cs_field");
+                let cdoc = stmt_doc.clone();
+                if let Some(ref short_cls) = current_type_short {
+                    cs_globals.string_consts.insert(
+                        format!("{}.{}", short_cls, const_name),
+                        (const_val.clone(), loc.clone(), cdoc.clone()),
+                    );
+                }
+                if let Some(ref full_cls) = current_type {
+                    cs_globals.string_consts.insert(
+                        format!("{}.{}", full_cls, const_name),
+                        (const_val.clone(), loc.clone(), cdoc.clone()),
+                    );
+                }
+                cs_globals
+                    .string_consts
+                    .entry(const_name)
+                    .or_insert((const_val, loc, cdoc));
+            }
+        }
+
+        // Extract C# -> Lua global injections on ANY executable line
+        extract_cs_lua_globals_from_line(
+            line,
+            &all_lines,
+            line_idx,
+            rel_path,
+            line_no,
+            stmt_doc.as_deref(),
+            current_type_short.as_deref(),
+            active_method.as_ref().map(|(m, p, _)| (m.as_str(), p.as_slice())),
+            cs_globals,
+        );
+
+        pending_plain_comment_lines.clear();
 
         if line.contains("[LuaCallCSharp")
             || line.contains("[XLua.LuaCallCSharp")
@@ -446,6 +686,7 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
 
         if current_type.is_none() {
             if let Some((kind, name, base)) = parse_type_decl(line) {
+                let short_name = name.clone();
                 let full_name = if current_namespace.is_empty() {
                     name
                 } else {
@@ -487,12 +728,16 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
                         entry.doc = parsed_doc.summary;
                     }
                     current_type = Some(full_name);
+                    current_type_short = Some(short_name);
                     type_brace_depth = brace_depth + 1;
                 }
             }
         } else if let Some(ref active_type) = current_type
             && brace_depth == type_brace_depth
         {
+            if let Some((mname, mparams)) = parse_any_cs_method_header(line, &current_namespace) {
+                active_method = Some((mname, mparams, brace_depth + 1));
+            }
             if let Some(meta) = types.get_mut(active_type) {
                 let parsed_doc = parse_cs_xml_doc(&pending_xml_doc_lines);
                 pending_xml_doc_lines.clear();
@@ -513,8 +758,15 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
                 '{' => brace_depth += 1,
                 '}' => {
                     brace_depth -= 1;
+                    if let Some((_, _, m_depth)) = &active_method
+                        && brace_depth < *m_depth
+                    {
+                        active_method = None;
+                    }
                     if current_type.is_some() && brace_depth < type_brace_depth {
                         current_type = None;
+                        current_type_short = None;
+                        active_method = None;
                         pending_xml_doc_lines.clear();
                     }
                 }
@@ -957,52 +1209,149 @@ fn resolve_cs_type_name(base: &str, current_ns: &str) -> String {
 
 fn render_unity_xlua_meta(
     types: &BTreeMap<String, &CsTypeMeta>,
+    cs_globals: &CsLuaGlobalCollector,
     emit_core_fallback: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("---@meta\n");
     out.push_str("-- Auto-generated by emmy_luals (Offline .NET DLL + C# Source + xLua Scanner).\n");
-    out.push_str("-- Supports CS.* completion, type checking, and direct Go-To-Definition to .cs files.\n\n");
+    out.push_str("-- Supports CS.* completion, C#-injected Lua globals, type checking, and direct Go-To-Definition to .cs files.\n\n");
 
     out.push_str("---@class CS\nCS = {}\n\n");
     out.push_str("---@param csType any\n---@return CS.System.Type\nfunction typeof(csType) end\n\n");
     out.push_str("---@class CS.System.Type\n---@field Name string\n---@field FullName string\n\n");
+    out.push_str("---@class CS.System.Collections.IEnumerator\n\n");
+    out.push_str(XLUA_BUILTIN_GLOBAL_STUB);
+    out.push('\n');
+
+    // Emit C#-injected Lua globals (e.g. `_luaEnv.Global.Set("HAS_LUA_SPLIT_BUNDLE", true)`,
+    // `Lua.xlua_setglobal(L, "import")`, `AddBuildin("cjson", ...)`, `DeviceABTest.SyncToLua(...)`)
+    if !cs_globals.globals.is_empty()
+        || !cs_globals.dotted_globals.is_empty()
+        || !cs_globals.add_buildins.is_empty()
+    {
+        out.push_str("-- ============================================================\n");
+        out.push_str("-- C# Host-Injected Lua Globals\n");
+        out.push_str("-- ============================================================\n\n");
+
+        for g in cs_globals.globals.values() {
+            out.push_str(&g.source_loc.format_marker());
+            out.push('\n');
+            if let Some(doc) = &g.doc {
+                emit_lua_doc_lines_capped(&mut out, doc, 3);
+            }
+            if g.lua_type == "fun(...: any): any" {
+                out.push_str("---@param ... any\n---@return any\n");
+                out.push_str(&format!("function {}(...) end\n\n", g.name));
+            } else {
+                out.push_str(&format!("---@type {}\n{} = nil\n\n", g.lua_type, g.name));
+            }
+        }
+
+        // Dotted `SetInPath("Foo.Bar", val)` globals
+        let mut declared_dotted_roots: BTreeSet<String> = BTreeSet::new();
+        for g in cs_globals.dotted_globals.values() {
+            let parts: Vec<&str> = g.name.split('.').collect();
+            let mut acc = String::new();
+            for part in &parts[..parts.len() - 1] {
+                if !acc.is_empty() {
+                    acc.push('.');
+                }
+                acc.push_str(part);
+                if !cs_globals.globals.contains_key(&acc) && !declared_dotted_roots.contains(&acc) {
+                    out.push_str(&format!("{} = {{}}\n", acc));
+                    declared_dotted_roots.insert(acc.clone());
+                }
+            }
+            out.push_str(&g.source_loc.format_marker());
+            out.push('\n');
+            if let Some(doc) = &g.doc {
+                emit_lua_doc_lines_capped(&mut out, doc, 3);
+            }
+            out.push_str(&format!("---@type {}\n{} = nil\n\n", g.lua_type, g.name));
+        }
+
+        // xLua `AddBuildin("cjson", ...)` built-in C modules used as globals
+        for (bname, bloc) in &cs_globals.add_buildins {
+            if cs_globals.globals.contains_key(bname) {
+                continue;
+            }
+            out.push_str(&bloc.format_marker());
+            out.push('\n');
+            if bname == "cjson" {
+                out.push_str(CJSON_BUILTIN_STUB);
+                out.push('\n');
+            } else {
+                out.push_str(&format!(
+                    "--- Built-in Lua C module registered via C# `AddBuildin(\"{}\", ...)`.\n---@type any\n{} = nil\n\n",
+                    bname, bname
+                ));
+            }
+        }
+    }
 
     if emit_core_fallback {
         out.push_str(CORE_UNITY_FALLBACK_STUBS);
         out.push('\n');
     }
 
-    let mut namespaces = BTreeSet::new();
+    let mut declared_tables: BTreeSet<String> = BTreeSet::new();
+    declared_tables.insert("CS".to_string());
+    if emit_core_fallback {
+        declared_tables.insert("CS.UnityEngine".to_string());
+        declared_tables.insert("CS.UnityEngine.UI".to_string());
+        declared_tables.insert("CS.TMPro".to_string());
+    }
+
+    // Emit pure namespace tables first — skip any prefix that is itself an emitted C# class
+    // (such as an outer class with nested types like `Engine.Modules.LuaModule`), so each C# class
+    // table is declared strictly ONCE and never collides with a plain `{}` table!
+    let mut pure_namespaces = BTreeSet::new();
     for full_name in types.keys() {
         let parts: Vec<&str> = full_name.split('.').collect();
         if parts.len() > 1 {
-            let mut acc = String::from("CS");
+            let mut raw_acc = String::new();
             for part in &parts[..parts.len() - 1] {
-                acc.push('.');
-                acc.push_str(part);
-                namespaces.insert(acc.clone());
+                if !raw_acc.is_empty() {
+                    raw_acc.push('.');
+                }
+                raw_acc.push_str(part);
+                if types.contains_key(&raw_acc) {
+                    break;
+                }
+                let cs_ns = format!("CS.{}", raw_acc);
+                if !declared_tables.contains(&cs_ns) {
+                    pure_namespaces.insert(cs_ns);
+                }
             }
         }
     }
 
-    for ns in &namespaces {
-        if emit_core_fallback
-            && matches!(
-                ns.as_str(),
-                "CS.UnityEngine" | "CS.UnityEngine.UI" | "CS.TMPro" | "CS.System"
-            )
-        {
-            continue;
-        }
+    for ns in &pure_namespaces {
         out.push_str(&format!("{} = {{}}\n", ns));
+        declared_tables.insert(ns.clone());
     }
-    if !namespaces.is_empty() {
+    if !pure_namespaces.is_empty() {
         out.push('\n');
     }
 
     for meta in types.values() {
         let cs_class = format!("CS.{}", meta.full_name);
+
+        // Lazily ensure any intermediate prefix beneath an emitted outer class exists first
+        let parts: Vec<&str> = meta.full_name.split('.').collect();
+        if parts.len() > 1 {
+            let mut cs_acc = String::from("CS");
+            for part in &parts[..parts.len() - 1] {
+                cs_acc.push('.');
+                cs_acc.push_str(part);
+                if !declared_tables.contains(&cs_acc) {
+                    out.push_str(&format!("{} = {{}}\n", cs_acc));
+                    declared_tables.insert(cs_acc.clone());
+                }
+            }
+        }
+
         if let Some(loc) = &meta.source_loc {
             out.push_str(&loc.format_marker());
             out.push('\n');
@@ -1052,6 +1401,7 @@ fn render_unity_xlua_meta(
             ));
         }
         out.push_str(&format!("{} = {{}}\n", cs_class));
+        declared_tables.insert(cs_class.clone());
 
         emit_cs_methods(
             &mut out,
@@ -1073,6 +1423,22 @@ fn render_unity_xlua_meta(
     }
 
     out
+}
+
+fn emit_lua_doc_lines_capped(out: &mut String, doc: &str, max_lines: usize) {
+    let mut emitted = 0usize;
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            out.push_str("--- ");
+            out.push_str(trimmed);
+            out.push('\n');
+            emitted += 1;
+            if emitted >= max_lines {
+                break;
+            }
+        }
+    }
 }
 
 fn emit_lua_doc_lines(out: &mut String, doc: &str) {
@@ -1178,8 +1544,680 @@ fn extract_quoted_string_in_register_func(line: &str) -> Option<String> {
     Some(rest[..end_quote].to_string())
 }
 
-fn strip_line_comment(line: &str) -> &str {
-    line.split("//").next().unwrap_or(line)
+fn split_cs_code_and_comment(raw_line: &str) -> (&str, Option<&str>) {
+    let bytes = raw_line.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let comment = raw_line[i + 2..].trim();
+            let comment_opt = if comment.is_empty() {
+                None
+            } else {
+                Some(comment)
+            };
+            return (&raw_line[..i], comment_opt);
+        }
+        i += 1;
+    }
+    (raw_line, None)
+}
+
+fn parse_cs_string_const(line: &str) -> Option<(String, String)> {
+    let eq = line.find('=')?;
+    let lhs = line[..eq].trim();
+    let rhs = line[eq + 1..].trim().trim_end_matches(';').trim();
+    let ident = lhs.split_whitespace().last()?.trim();
+    if !is_valid_ident(ident) {
+        return None;
+    }
+    let val = parse_cs_string_literal(rhs)?;
+    if val.is_empty() {
+        return None;
+    }
+    Some((ident.to_string(), val))
+}
+
+fn parse_cs_string_literal(expr: &str) -> Option<String> {
+    let s = expr.trim();
+    let s = s.strip_prefix('@').unwrap_or(s);
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        if !inner.contains('"') {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+fn parse_any_cs_method_header(line: &str, ns: &str) -> Option<(String, Vec<(String, String)>)> {
+    if line.contains(" class ")
+        || line.contains(" struct ")
+        || line.contains(" enum ")
+        || line.contains(" interface ")
+        || line.contains(" delegate ")
+        || line.starts_with("if ")
+        || line.starts_with("if(")
+        || line.starts_with("for ")
+        || line.starts_with("for(")
+        || line.starts_with("foreach ")
+        || line.starts_with("foreach(")
+        || line.starts_with("while ")
+        || line.starts_with("while(")
+        || line.starts_with("switch ")
+        || line.starts_with("switch(")
+        || line.starts_with("catch")
+        || line.starts_with("using ")
+        || line.starts_with("using(")
+        || line.starts_with("return ")
+        || line.ends_with(';')
+    {
+        return None;
+    }
+    let lparen = line.find('(')?;
+    let rparen = line[lparen + 1..].find(')')?;
+    let before = line[..lparen].trim();
+    let params_str = &line[lparen + 1..lparen + 1 + rparen];
+    let mut split = before.rsplitn(2, char::is_whitespace);
+    let raw_name = split.next()?.trim();
+    let before_name = split.next()?.trim();
+    if before_name.is_empty() {
+        return None;
+    }
+    let method_name = raw_name.split('<').next().unwrap_or(raw_name).trim();
+    if !is_valid_ident(method_name) {
+        return None;
+    }
+    let params = parse_cs_params(params_str, ns);
+    Some((method_name.to_string(), params))
+}
+
+fn is_lua_builtin_or_reserved_global(name: &str) -> bool {
+    matches!(
+        name,
+        "_G" | "_VERSION"
+            | "_ENV"
+            | "assert"
+            | "collectgarbage"
+            | "dofile"
+            | "error"
+            | "getmetatable"
+            | "ipairs"
+            | "load"
+            | "loadfile"
+            | "loadstring"
+            | "next"
+            | "pairs"
+            | "pcall"
+            | "print"
+            | "rawequal"
+            | "rawget"
+            | "rawlen"
+            | "rawset"
+            | "require"
+            | "select"
+            | "setmetatable"
+            | "tonumber"
+            | "tostring"
+            | "type"
+            | "warn"
+            | "xpcall"
+            | "unpack"
+            | "setfenv"
+            | "getfenv"
+            | "module"
+            | "coroutine"
+            | "debug"
+            | "io"
+            | "math"
+            | "os"
+            | "package"
+            | "string"
+            | "table"
+            | "utf8"
+            | "bit32"
+            | "CS"
+            | "typeof"
+            | "xlua"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_cs_lua_globals_from_line(
+    line: &str,
+    all_lines: &[&str],
+    line_idx: usize,
+    rel_path: &str,
+    line_no: usize,
+    stmt_doc: Option<&str>,
+    current_type_short: Option<&str>,
+    active_method: Option<(&str, &[(String, String)])>,
+    collector: &mut CsLuaGlobalCollector,
+) {
+    // Skip extern P/Invoke or method declarations of the C-API / helper signatures themselves
+    let is_decl_line = line.contains(" extern ")
+        || line.contains("void AddBuildin(")
+        || line.contains("int xlua_setglobal(")
+        || line.contains("void lua_setglobal(")
+        || line.contains("void SetGlobal(")
+        || line.contains("void SetInPath<")
+        || line.contains("void Set<");
+    if is_decl_line {
+        return;
+    }
+
+    // 1. xLua `.Global.Set(...)` / `.Global.Set<K, V>(...)` and `.Global.SetInPath(...)`
+    for (pat, is_path_mode) in [(".Global.Set", false), (".Global.SetInPath", true)] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = line[search_from..].find(pat) {
+            let pos = search_from + rel_pos;
+            let after = &line[pos + pat.len()..];
+            search_from = pos + pat.len();
+
+            // Skip `.Global.SetInPath` when matching `.Global.Set`
+            if !is_path_mode && after.starts_with("InPath") {
+                continue;
+            }
+            let (generic_val_ty, args_slice) = match parse_optional_generic_and_call_args(after) {
+                Some(v) => v,
+                None => continue,
+            };
+            let args = split_top_level_args(args_slice);
+            if args.len() < 2 {
+                continue;
+            }
+            let key_arg = args[0].trim();
+            let val_arg = args[1].trim();
+            let mut lua_ty = infer_lua_type_from_cs_expr(val_arg);
+            if lua_ty == "any"
+                && let Some(gty) = generic_val_ty
+            {
+                lua_ty = gty;
+            }
+            let loc = SourceLocation::new(rel_path, line_no, "cs_global");
+
+            if let Some(key_lit) = parse_cs_string_literal(key_arg) {
+                if is_path_mode || key_lit.contains('.') {
+                    collector.insert_dotted_global(
+                        key_lit,
+                        lua_ty,
+                        stmt_doc.map(str::to_string),
+                        loc,
+                    );
+                } else {
+                    collector.insert_global(CsLuaGlobal {
+                        name: key_lit,
+                        lua_type: lua_ty,
+                        doc: stmt_doc.map(str::to_string),
+                        source_loc: loc,
+                    });
+                }
+            } else if let Some((mname, mparams)) = active_method
+                && let Some(cls_short) = current_type_short
+                && let Some(key_idx) = mparams
+                    .iter()
+                    .position(|(pn, _)| pn.trim_end_matches('?') == key_arg)
+            {
+                // Discovered a reusable C# wrapper helper (e.g. `DeviceABTest.SyncToLua(key, val)`)!
+                let val_param_idx = mparams
+                    .iter()
+                    .position(|(pn, _)| pn.trim_end_matches('?') == val_arg);
+                let default_lua_type = val_param_idx
+                    .and_then(|idx| mparams.get(idx))
+                    .map(|(_, ty)| ty.clone())
+                    .unwrap_or_else(|| lua_ty.clone());
+                let already = collector.wrappers.iter().any(|w| {
+                    w.class_short == cls_short && w.method_name == mname && w.key_param_idx == key_idx
+                });
+                if !already {
+                    collector.wrappers.push(CsGlobalWrapperMethod {
+                        class_short: cls_short.to_string(),
+                        method_name: mname.to_string(),
+                        key_param_idx: key_idx,
+                        val_param_idx,
+                        default_lua_type,
+                    });
+                }
+            } else if looks_like_cs_const_ref(key_arg) {
+                collector.deferred_const_sets.push(DeferredConstGlobalSet {
+                    const_expr: key_arg.to_string(),
+                    enclosing_class: current_type_short.map(str::to_string),
+                    lua_type: lua_ty,
+                    doc: stmt_doc.map(str::to_string),
+                    source_loc: loc,
+                });
+            }
+        }
+    }
+
+    // 2. Lua / xLua C-API `xlua_setglobal(L, "NAME")`, `lua_setglobal(L, "NAME")`, `lua_register(L, "NAME", fn)`
+    for (pat, is_register) in [
+        ("xlua_setglobal(", false),
+        ("lua_setglobal(", false),
+        ("lua_register(", true),
+    ] {
+        if let Some(pos) = line.find(pat) {
+            let after_open = &line[pos + pat.len() - 1..];
+            if let Some((_, args_slice)) = parse_optional_generic_and_call_args(after_open) {
+                let args = split_top_level_args(args_slice);
+                if args.len() >= 2
+                    && let Some(key_lit) = parse_cs_string_literal(args[1].trim())
+                {
+                    let lua_ty = if is_register {
+                        "fun(...: any): any".to_string()
+                    } else {
+                        infer_lua_type_from_preceding_capi_pushes(all_lines, line_idx)
+                    };
+                    collector.insert_global(CsLuaGlobal {
+                        name: key_lit,
+                        lua_type: lua_ty,
+                        doc: stmt_doc.map(str::to_string),
+                        source_loc: SourceLocation::new(rel_path, line_no, "cs_global"),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Generic Lua host `.SetGlobal("NAME", expr)` (ToLua / SLua / MoonSharp / custom bridge)
+    if let Some(pos) = line.find(".SetGlobal(") {
+        let prefix_lower = line[..pos].to_ascii_lowercase();
+        let is_lua_recv = (prefix_lower.contains("lua")
+            || prefix_lower.contains("script")
+            || prefix_lower.contains("global")
+            || prefix_lower.contains("vm"))
+            && !prefix_lower.contains("shader")
+            && !prefix_lower.contains("commandbuffer")
+            && !prefix_lower.contains("material")
+            && !prefix_lower.contains("animator");
+        if is_lua_recv
+            && let Some((_, args_slice)) =
+                parse_optional_generic_and_call_args(&line[pos + ".SetGlobal".len()..])
+        {
+            let args = split_top_level_args(args_slice);
+            if args.len() >= 2 {
+                let key_arg = args[0].trim();
+                let val_arg = args[1].trim();
+                let lua_ty = infer_lua_type_from_cs_expr(val_arg);
+                let loc = SourceLocation::new(rel_path, line_no, "cs_global");
+                if let Some(key_lit) = parse_cs_string_literal(key_arg) {
+                    collector.insert_global(CsLuaGlobal {
+                        name: key_lit,
+                        lua_type: lua_ty,
+                        doc: stmt_doc.map(str::to_string),
+                        source_loc: loc,
+                    });
+                } else if looks_like_cs_const_ref(key_arg) {
+                    collector.deferred_const_sets.push(DeferredConstGlobalSet {
+                        const_expr: key_arg.to_string(),
+                        enclosing_class: current_type_short.map(str::to_string),
+                        lua_type: lua_ty,
+                        doc: stmt_doc.map(str::to_string),
+                        source_loc: loc,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Indexer assignment `.Global["NAME"] = expr` or `luaState["NAME"] = expr`
+    if let Some(bracket_pos) = line.find("[\"")
+        && let Some(rel_close) = line[bracket_pos + 2..].find("\"]")
+    {
+        let prefix = line[..bracket_pos].trim();
+        let after_bracket = line[bracket_pos + 2 + rel_close + 2..].trim();
+        let is_assign = after_bracket.starts_with('=') && !after_bracket.starts_with("==");
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let is_lua_global_recv = prefix.ends_with(".Global")
+            || prefix == "Global"
+            || prefix_lower.ends_with("luastate")
+            || prefix_lower.ends_with("luaenv")
+            || prefix_lower.ends_with("lua_env")
+            || prefix_lower.ends_with("lua_state")
+            || prefix_lower.ends_with(".globals");
+        if is_assign && is_lua_global_recv {
+            let key_lit = &line[bracket_pos + 2..bracket_pos + 2 + rel_close];
+            let rhs = after_bracket[1..].trim().trim_end_matches(';').trim();
+            if is_valid_ident(key_lit) {
+                collector.insert_global(CsLuaGlobal {
+                    name: key_lit.to_string(),
+                    lua_type: infer_lua_type_from_cs_expr(rhs),
+                    doc: stmt_doc.map(str::to_string),
+                    source_loc: SourceLocation::new(rel_path, line_no, "cs_global"),
+                });
+            }
+        }
+    }
+
+    // 5. xLua `AddBuildin("cjson", Lua.LoadCJson)` built-in C modules
+    if let Some(pos) = line.find("AddBuildin(") {
+        let after_open = &line[pos + "AddBuildin".len()..];
+        if let Some((_, args_slice)) = parse_optional_generic_and_call_args(after_open) {
+            let args = split_top_level_args(args_slice);
+            if let Some(first) = args.first()
+                && let Some(mod_name) = parse_cs_string_literal(first.trim())
+                && is_valid_ident(&mod_name)
+                && !is_lua_builtin_or_reserved_global(&mod_name)
+                && mod_name != "socket"
+            {
+                collector
+                    .add_buildins
+                    .entry(mod_name)
+                    .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_global"));
+            }
+        }
+    }
+}
+
+fn resolve_wrapper_global_calls(
+    cs_source_paths: &[(std::path::PathBuf, String)],
+    collector: &mut CsLuaGlobalCollector,
+) {
+    let wrappers = collector.wrappers.clone();
+    for (path, rel_path) in cs_source_paths {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        if !wrappers.iter().any(|w| content.contains(&w.method_name)) {
+            continue;
+        }
+        let mut current_class_short: Option<String> = None;
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let (code_part, trailing_comment) = split_cs_code_and_comment(raw_line);
+            let line = code_part.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((_, name, _)) = parse_type_decl(line) {
+                current_class_short = Some(name);
+            }
+            for w in &wrappers {
+                let needle = format!("{}(", w.method_name);
+                let Some(pos) = line.find(&needle) else {
+                    continue;
+                };
+                // Skip the wrapper method's own definition header
+                if line[..pos].contains(" void ")
+                    || line[..pos].contains(" bool ")
+                    || line[..pos].contains(" static ")
+                {
+                    continue;
+                }
+                let after = &line[pos + w.method_name.len()..];
+                let Some((_, args_slice)) = parse_optional_generic_and_call_args(after) else {
+                    continue;
+                };
+                let args = split_top_level_args(args_slice);
+                let Some(raw_key) = args.get(w.key_param_idx) else {
+                    continue;
+                };
+                let key_arg = raw_key.trim();
+                let resolved = if let Some(lit) = parse_cs_string_literal(key_arg) {
+                    Some((lit, None))
+                } else {
+                    collector.resolve_string_const(key_arg, current_class_short.as_deref())
+                };
+                let Some((global_name, const_doc)) = resolved else {
+                    continue;
+                };
+                let val_ty = w
+                    .val_param_idx
+                    .and_then(|idx| args.get(idx))
+                    .map(|expr| infer_lua_type_from_cs_expr(expr.trim()))
+                    .filter(|ty| ty != "any")
+                    .unwrap_or_else(|| w.default_lua_type.clone());
+                let doc = trailing_comment
+                    .map(str::to_string)
+                    .or(const_doc);
+                collector.insert_global(CsLuaGlobal {
+                    name: global_name,
+                    lua_type: val_ty,
+                    doc,
+                    source_loc: SourceLocation::new(rel_path, line_idx + 1, "cs_global"),
+                });
+            }
+        }
+    }
+}
+
+fn parse_optional_generic_and_call_args(after_name: &str) -> Option<(Option<String>, &str)> {
+    let mut s = after_name;
+    let mut generic_val_type = None;
+    if s.starts_with('<') {
+        let mut depth = 0i32;
+        let mut end_idx = None;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = end_idx?;
+        let gen_inner = &s[1..close];
+        let gen_parts = split_top_level_args(gen_inner);
+        if let Some(last_ty) = gen_parts.last() {
+            let mapped = map_cs_type_to_lua(last_ty.trim(), "");
+            if mapped != "any" {
+                generic_val_type = Some(mapped);
+            }
+        }
+        s = s[close + 1..].trim_start();
+    }
+    if !s.starts_with('(') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((generic_val_type, &s[1..i]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_args(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = args.as_bytes();
+    let mut start = 0usize;
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'<' => angle += 1,
+            b'>' => angle -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b',' if paren == 0 && angle == 0 && bracket == 0 && brace == 0 => {
+                out.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = args[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn looks_like_cs_const_ref(expr: &str) -> bool {
+    let s = expr.trim();
+    !s.is_empty()
+        && !s.contains('(')
+        && !s.contains(' ')
+        && s.split('.').all(is_valid_ident)
+}
+
+fn infer_lua_type_from_cs_expr(expr: &str) -> String {
+    let s = expr.trim();
+    if s.is_empty() {
+        return "any".to_string();
+    }
+    if s == "true" || s == "false" {
+        return "boolean".to_string();
+    }
+    if s.starts_with('"')
+        || s.starts_with("@\"")
+        || s.starts_with("$\"")
+        || s == "string.Empty"
+    {
+        return "string".to_string();
+    }
+    if s.starts_with("new Func<")
+        || s.starts_with("new System.Func<")
+        || s.starts_with("new Action")
+        || s.starts_with("new System.Action")
+        || s.contains("=>")
+        || s.starts_with("delegate")
+    {
+        return "fun(...: any): any".to_string();
+    }
+    // Numeric literals (`42`, `-1`, `0x10`, `1.5f`, `3.14`)
+    let num = s.trim_start_matches(['-', '+']);
+    if !num.is_empty() && num.as_bytes()[0].is_ascii_digit() {
+        let trimmed_suf = num.trim_end_matches(['f', 'F', 'd', 'D', 'm', 'M', 'l', 'L', 'u', 'U']);
+        if trimmed_suf.starts_with("0x") || trimmed_suf.starts_with("0X") {
+            return "integer".to_string();
+        }
+        if trimmed_suf.contains('.') || num.ends_with(['f', 'F', 'd', 'D', 'm', 'M']) {
+            return "number".to_string();
+        }
+        if trimmed_suf.chars().all(|c| c.is_ascii_digit() || c == '_') {
+            return "integer".to_string();
+        }
+    }
+    "any".to_string()
+}
+
+fn infer_lua_type_from_preceding_capi_pushes(all_lines: &[&str], line_idx: usize) -> String {
+    let start = line_idx.saturating_sub(3);
+    for raw in all_lines[start..line_idx].iter().rev() {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("pushstdcallcfunction")
+            || lower.contains("pushcfunction")
+            || lower.contains("pushcclosure")
+        {
+            return "fun(...: any): any".to_string();
+        }
+        if lower.contains("pushboolean") {
+            return "boolean".to_string();
+        }
+        if lower.contains("pushinteger") || lower.contains("pushint64") {
+            return "integer".to_string();
+        }
+        if lower.contains("pushnumber") {
+            return "number".to_string();
+        }
+        if lower.contains("pushstring") {
+            return "string".to_string();
+        }
+        if lower.contains("newtable") || lower.contains("createtable") {
+            return "table".to_string();
+        }
+    }
+    "any".to_string()
 }
 
 pub fn is_valid_ident(s: &str) -> bool {
@@ -1190,6 +2228,54 @@ pub fn is_valid_ident(s: &str) -> bool {
             .unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
+
+const XLUA_BUILTIN_GLOBAL_STUB: &str = r#"---@class xlua
+---@field [string] any
+xlua = {}
+---@param csType any
+function xlua.private_accessible(csType) end
+---@param csType any
+---@param methodName string|table
+---@param func? function
+function xlua.hotfix(csType, methodName, func) end
+---@param obj any
+---@param csType any
+---@return any
+function xlua.cast(obj, csType) end
+---@param csType any
+---@param memberName string
+---@param ... any
+---@return any
+function xlua.access(csType, memberName, ...) end
+---@param csType any
+---@param methodName string
+---@param ... any
+---@return function
+function xlua.get_generic_method(csType, methodName, ...) end
+---@param csType any
+---@param methodName string
+---@param ... any
+function xlua.import_generic_method(csType, methodName, ...) end
+---@param obj any
+---@return any
+function xlua.structclone(obj) end
+---@param obj any
+function xlua.clear(obj) end
+"#;
+
+const CJSON_BUILTIN_STUB: &str = r#"--- Built-in Lua CJSON module registered via C# `AddBuildin("cjson", ...)`.
+---@class cjson
+---@field null lightuserdata
+---@field empty_array lightuserdata
+---@field [string] any
+cjson = {}
+---@param value any
+---@return string
+function cjson.encode(value) end
+---@param json string
+---@return any
+function cjson.decode(json) end
+"#;
 
 const CORE_UNITY_FALLBACK_STUBS: &str = r#"CS.UnityEngine = {}
 CS.UnityEngine.UI = {}

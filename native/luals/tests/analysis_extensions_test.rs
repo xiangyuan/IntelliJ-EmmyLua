@@ -1178,3 +1178,240 @@ RunScene()
     let _ = child.wait();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cs_injected_lua_globals_and_nested_cs_class_no_false_diagnostics() {
+    use hao::dotnet::entries::well_known::SystemType;
+    use hao::dotnet::entries::{Field, Method, TypeDef, TypeDefOrRef};
+    use hao::dotnet::md::streams::tables_stream::{FieldFlags, MethodFlags, TypeAttributes};
+    use hao::dotnet::module::{ModuleKind, TargetRuntime};
+    use hao::dotnet::signature::{FieldSig, MethodSig, TypeSig};
+    use hao::Module;
+
+    let root = make_temp_dir("cs_lua_globals");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Library/ScriptAssemblies")).unwrap();
+    fs::create_dir_all(root.join("Assets/Engine/Engine.Modules")).unwrap();
+    fs::create_dir_all(root.join("Assets/Game.Native")).unwrap();
+    fs::create_dir_all(root.join("Assets/LuaScripts")).unwrap();
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 2022.3.42f1\n",
+    )
+    .unwrap();
+
+    // Synthesize a .NET DLL with outer `Engine.Modules.LuaModule` and nested `SplitPreloadState`
+    let mut module = Module::new("Assembly-CSharp", ModuleKind::Dll, TargetRuntime::NetCore(8));
+    let obj_ref = module.corlib_type(SystemType::Object).unwrap();
+    let lm_td = module.add_type(TypeDef::new(
+        TypeAttributes::Public,
+        "Engine.Modules",
+        "LuaModule",
+        Some(obj_ref.clone()),
+    ));
+    let lm_sig = TypeSig::Class(TypeDefOrRef::TypeDef(lm_td.clone()));
+    lm_td.add_field(Field::new(
+        FieldFlags::Public | FieldFlags::Static,
+        "Instance",
+        FieldSig::new(lm_sig),
+    ));
+    lm_td.add_method(Method::new(
+        MethodFlags::Public,
+        "PrepareBundleForReload",
+        MethodSig::new_instance(TypeSig::OBJECT, vec![]),
+    ));
+    let nested_td = module.add_type(TypeDef::new(
+        TypeAttributes::NestedPublic,
+        "",
+        "SplitPreloadState",
+        Some(obj_ref),
+    ));
+    lm_td.get_mut().nested_types.push(nested_td);
+    fs::write(
+        root.join("Library/ScriptAssemblies/Assembly-CSharp.dll"),
+        module.write().unwrap(),
+    )
+    .unwrap();
+
+    // C# files injecting Lua globals via every common pattern
+    fs::write(
+        root.join("Assets/Engine/Engine.Modules/LuaModule.cs"),
+        r#"using System.Collections;
+namespace Engine.Modules
+{
+    public class LuaModule
+    {
+        public static LuaModule Instance;
+        public void Setup(dynamic _luaEnv, System.IntPtr L)
+        {
+            _luaEnv?.AddBuildin("cjson", Lua.LoadCJson);
+            Lua.lua_pushstdcallcfunction(L, LuaImport);
+            Lua.xlua_setglobal(L, "import");
+            Lua.xlua_setglobal(L, "print");
+            // 全平台统一走分片包，保留该全局开关供 Lua 侧识别
+            _luaEnv.Global.Set("HAS_LUA_SPLIT_BUNDLE", true);
+            _luaEnv.Global.Set<string, int>("LUA_BUILD_NUM", GetBuildNum());
+            _luaEnv.Global.SetInPath("HostFlags.IsBeta", true);
+            _luaEnv.Global["CUSTOM_CHANNEL"] = "cn";
+            luaState.SetGlobal("TOLUA_STYLE_VER", 2);
+            // Must NOT be extracted as Lua globals!
+            Shader.SetGlobalFloat("DAY_NIGHT", 1f);
+            s_CommandBuffer.SetGlobalVector("FLIP_Y", v);
+        }
+        public IEnumerator PrepareBundleForReload() { yield break; }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("Assets/Game.Native/Game.cs"),
+        r#"namespace Game.Native
+{
+    public class Game
+    {
+        public const string DirectConstKey = "DIRECT_CONST_FLAG";
+        public void Boot(dynamic luaEnv)
+        {
+            luaEnv.Global.Set("NEW_START_FLOW", true); // 添加一个新的启动流程
+            luaEnv.Global.Set(DirectConstKey, false);
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("Assets/Game.Native/DeviceABTest.cs"),
+        r#"namespace Game.Native
+{
+    public static class DeviceABTest
+    {
+        public const string StartupHideSplashImageLuaKey = "AB_STARTUP_HIDE_SPLASH_IMAGE";
+
+        public static void SyncToLua(string luaGlobalKey, string group)
+        {
+            LuaModule.Instance.XLuaEnv.Global.Set(luaGlobalKey, group);
+        }
+    }
+
+    public class MiniGameStarting
+    {
+        void Run(string abGroup)
+        {
+            DeviceABTest.SyncToLua(DeviceABTest.StartupHideSplashImageLuaKey, abGroup);
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = root.join(".emmy").join("generated");
+    let sync = sync_workspace_metadata(&root, &out_dir, &OopSynthConfig::default(), false, false)
+        .unwrap();
+    let unity = sync.unity.expect("unity scan report");
+    assert!(
+        unity.cs_lua_globals >= 9,
+        "Expected at least 9 extracted C# Lua globals, got {}",
+        unity.cs_lua_globals
+    );
+
+    let unity_stub = fs::read_to_string(out_dir.join("unity_xlua_scan.d.lua")).unwrap();
+    // 1. All C# globals present with docs & markers
+    assert!(unity_stub.contains("HAS_LUA_SPLIT_BUNDLE = nil"));
+    assert!(unity_stub.contains("全平台统一走分片包"));
+    assert!(unity_stub.contains("NEW_START_FLOW = nil"));
+    assert!(unity_stub.contains("添加一个新的启动流程"));
+    assert!(unity_stub.contains("LUA_BUILD_NUM = nil"));
+    assert!(unity_stub.contains("HostFlags.IsBeta = nil"));
+    assert!(unity_stub.contains("CUSTOM_CHANNEL = nil"));
+    assert!(unity_stub.contains("TOLUA_STYLE_VER = nil"));
+    assert!(unity_stub.contains("DIRECT_CONST_FLAG = nil"));
+    assert!(unity_stub.contains("AB_STARTUP_HIDE_SPLASH_IMAGE = nil"));
+    assert!(unity_stub.contains("function import(...) end"));
+    assert!(unity_stub.contains("cjson = {}"));
+    assert!(unity_stub.contains("xlua = {}"));
+
+    // 2. False positives excluded (Shader.SetGlobalFloat / CommandBuffer / Lua builtin `print`)
+    assert!(!unity_stub.contains("DAY_NIGHT"));
+    assert!(!unity_stub.contains("FLIP_Y"));
+    assert!(!unity_stub.contains("\nprint ="));
+
+    // 3. Outer class `CS.Engine.Modules.LuaModule` with nested `SplitPreloadState` must be declared ONCE!
+    assert_eq!(
+        unity_stub.matches("CS.Engine.Modules.LuaModule = {}").count(),
+        1,
+        "Outer C# class with nested types must not be declared twice as plain table + @class"
+    );
+
+    // 4. `source_index.json` points directly to the `.cs` definition lines
+    let idx: SourceIndex =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("source_index.json")).unwrap())
+            .unwrap();
+    let split_loc = idx
+        .symbols
+        .get("HAS_LUA_SPLIT_BUNDLE")
+        .expect("HAS_LUA_SPLIT_BUNDLE indexed");
+    assert_eq!(split_loc.file, "Assets/Engine/Engine.Modules/LuaModule.cs");
+    assert_eq!(split_loc.line, 14);
+    let ab_loc = idx
+        .symbols
+        .get("AB_STARTUP_HIDE_SPLASH_IMAGE")
+        .expect("AB_STARTUP_HIDE_SPLASH_IMAGE indexed via SyncToLua wrapper");
+    assert_eq!(ab_loc.file, "Assets/Game.Native/DeviceABTest.cs");
+
+    // 5. Real `VirtualWorkspace` check: ZERO undefined-global & ZERO need-check-nil warnings!
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def_files(vec![
+        ("unity_xlua_scan.d.lua", &unity_stub),
+        (
+            "GameStartInit.lua",
+            r#"
+if HAS_LUA_SPLIT_BUNDLE == true then
+    coroutine.yield(CS.Engine.Modules.LuaModule.Instance:PrepareBundleForReload())
+end
+if not NEW_START_FLOW or DIRECT_CONST_FLAG == false then
+    local mod = import("Game.Entry")
+    local encoded = cjson.encode({ ok = true, ver = TOLUA_STYLE_VER, build = LUA_BUILD_NUM })
+    xlua.private_accessible(CS.Engine.Modules.LuaModule)
+    local _ = mod
+    local _2 = encoded
+end
+if AB_STARTUP_HIDE_SPLASH_IMAGE == "B" and HostFlags.IsBeta and CUSTOM_CHANNEL == "cn" then
+    return true
+end
+"#,
+        ),
+    ]);
+
+    for (expr, expected) in [
+        ("HAS_LUA_SPLIT_BUNDLE", "boolean"),
+        ("NEW_START_FLOW", "boolean"),
+        ("LUA_BUILD_NUM", "integer"),
+        ("CUSTOM_CHANNEL", "string"),
+        ("TOLUA_STYLE_VER", "integer"),
+        ("AB_STARTUP_HIDE_SPLASH_IMAGE", "string"),
+        ("HostFlags.IsBeta", "boolean"),
+    ] {
+        let ty = ws.expr_ty(expr);
+        assert_eq!(ws.humanize_type(ty), expected, "unexpected type for {}", expr);
+    }
+
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedGlobal,
+        "if HAS_LUA_SPLIT_BUNDLE == true then return NEW_START_FLOW, AB_STARTUP_HIDE_SPLASH_IMAGE, cjson.null, xlua.hotfix end"
+    ));
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedGlobal,
+        "if HAS_LUA_SPLIT_BUNDLE == nil or not NEW_START_FLOW then return import('Game.Entry') end"
+    ));
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::NeedCheckNil,
+        "local r = CS.Engine.Modules.LuaModule.Instance:PrepareBundleForReload(); return r"
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -17,8 +17,8 @@ use crate::static_infer::{CachedStaticFileFacts, StaticInferReport};
 use crate::string_rules::{StringRulesReport, WorkspaceRulesConfig};
 use crate::unity_scan::UnityScanReport;
 
-pub const SYNC_CACHE_SCHEMA_VERSION: u32 = 3;
-pub const SYNC_CACHE_FILENAME: &str = ".sync_cache_v3.json";
+pub const SYNC_CACHE_SCHEMA_VERSION: u32 = 4;
+pub const SYNC_CACHE_FILENAME: &str = ".sync_cache_v4.json";
 pub const LUA_FILE_CACHE_FILENAME: &str = ".lua_file_cache_v1.json";
 
 /// Separate per-file Lua AST fact cache so warm no-op syncs never even read/deserialize
