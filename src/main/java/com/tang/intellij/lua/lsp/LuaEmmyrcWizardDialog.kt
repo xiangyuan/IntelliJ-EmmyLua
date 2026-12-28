@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
@@ -50,7 +51,7 @@ class LuaEmmyrcWizardDialog(
 
         luaVersionCombo.selectedItem = detection.suggestedLuaVersion.ifBlank { "Lua5.4" }
         val workspaceIsUnityRoot = detection.isUnityProject &&
-            (detection.unityRoot == null || detection.unityRoot == project.basePath)
+            (detection.unityRoot == null || samePath(detection.unityRoot, project.basePath))
         luaTxtCheck.isSelected = workspaceIsUnityRoot || detection.luaTxtFileCount > 0
         unityModeCheck.isSelected = detection.isUnityProject || detection.hasXlua
         sourceRootsField.text = detection.luaSourceRoots.joinToString(", ")
@@ -76,7 +77,7 @@ class LuaEmmyrcWizardDialog(
                 append("Unity")
                 detection.unityVersion?.let { append(" $it") }
                 if (detection.hasXlua) append(" + xLua")
-                if (!detection.unityRoot.isNullOrBlank() && detection.unityRoot != project.basePath) {
+                if (!detection.unityRoot.isNullOrBlank() && !samePath(detection.unityRoot, project.basePath)) {
                     append(" [parent: ${detection.unityRoot}]")
                 }
             } else {
@@ -231,5 +232,12 @@ class LuaEmmyrcWizardDialog(
 
     private fun parseCsv(raw: String): List<String> {
         return raw.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun samePath(a: String?, b: String?): Boolean {
+        if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+        val na = a.replace('\\', '/').trimEnd('/')
+        val nb = b.replace('\\', '/').trimEnd('/')
+        return na.equals(nb, ignoreCase = SystemInfo.isWindows)
     }
 }

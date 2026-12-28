@@ -3,6 +3,7 @@ package com.tang.intellij.lua.lsp
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationHandler
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.util.PsiTreeUtil
@@ -154,7 +155,13 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
         }
 
         val currentRel = project.basePath?.let { base ->
-            vFile.path.removePrefix(base).trimStart('/', '\\').replace('\\', '/')
+            val normFile = vFile.path.replace('\\', '/')
+            val normBase = base.replace('\\', '/').trimEnd('/')
+            if (normFile.startsWith(normBase, ignoreCase = SystemInfo.isWindows)) {
+                normFile.substring(normBase.length).trimStart('/')
+            } else {
+                normFile
+            }
         }
 
         val indexExpr = sourceElement.parent as? LuaIndexExpr

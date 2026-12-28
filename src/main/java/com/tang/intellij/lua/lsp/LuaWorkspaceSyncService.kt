@@ -12,6 +12,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
@@ -76,7 +77,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                 var unityEditorApiChanged = false
                 for (event in events) {
                     val path = event.path
-                    if (!path.startsWith(basePath)) continue
+                    if (!path.startsWith(basePath, ignoreCase = SystemInfo.isWindows)) continue
                     if (path.contains("/.emmy/generated/") || path.contains("\\.emmy\\generated\\")) {
                         continue
                     }
@@ -291,7 +292,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
 
             // Warm VFS handle for enclosing parent Unity Assets/ when opened in a Lua subfolder
             val parentUnityRoot = detection?.unityRoot
-            if (!parentUnityRoot.isNullOrBlank() && parentUnityRoot != basePath) {
+            if (!parentUnityRoot.isNullOrBlank() && !isSamePath(parentUnityRoot, basePath)) {
                 val parentAssets = Paths.get(parentUnityRoot, "Assets")
                 if (Files.isDirectory(parentAssets)) {
                     LocalFileSystem.getInstance().refreshAndFindFileByNioFile(parentAssets)
@@ -378,6 +379,13 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
 
     override fun dispose() {
         debounceAlarm.cancelAllRequests()
+    }
+
+    private fun isSamePath(a: String?, b: String?): Boolean {
+        if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+        val na = a.replace('\\', '/').trimEnd('/')
+        val nb = b.replace('\\', '/').trimEnd('/')
+        return na.equals(nb, ignoreCase = SystemInfo.isWindows)
     }
 
     companion object {

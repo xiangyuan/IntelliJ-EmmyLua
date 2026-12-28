@@ -11,8 +11,53 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-luals:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            dest: mac/arm64
+            bin: emmy_luals
+          - os: macos-14
+            target: x86_64-apple-darwin
+            dest: mac/x64
+            bin: emmy_luals
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            dest: windows/x64
+            bin: emmy_luals.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            dest: linux/x64
+            bin: emmy_luals
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build emmy_luals (${{ matrix.dest }})
+        working-directory: native/luals
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p "luals-stage/${{ matrix.dest }}"
+          cp "native/luals/target/${{ matrix.target }}/release/${{ matrix.bin }}" "luals-stage/${{ matrix.dest }}/${{ matrix.bin }}"
+
+      - name: Upload luals binary
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: luals-${{ matrix.target }}
+          path: luals-stage/
+
+  build:
+    needs: build-luals
     runs-on: ubuntu-latest
 
     env:
@@ -22,6 +67,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Download bundled emmy_luals binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: luals-*
+          merge-multiple: true
+          path: src/main/resources/luals
+
+      - name: Ensure executable bit on Unix luals binaries
+        run: |
+          chmod +x src/main/resources/luals/mac/*/emmy_luals src/main/resources/luals/linux/*/emmy_luals || true
 
       - name: Set up JDK 25
         id: setup-jdk-25
