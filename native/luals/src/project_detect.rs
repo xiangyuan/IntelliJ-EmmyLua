@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaLocalStat, LuaParser,
-    ParserConfig,
+    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat,
+    LuaParser, ParserConfig,
 };
 use serde::{Deserialize, Serialize};
 use walkdir::{DirEntry, WalkDir};
@@ -63,6 +63,15 @@ const IGNORED_DIRS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SuggestedStringRule {
+    pub call: String,
+    pub target_templates: Vec<String>,
+    pub sample_keys: Vec<String>,
+    pub hit_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectDetectionReport {
     pub workspace_root: String,
     pub is_unity_project: bool,
@@ -78,8 +87,14 @@ pub struct ProjectDetectionReport {
     pub require_patterns: Vec<String>,
     pub require_like_functions: Vec<String>,
     pub detected_oop_factories: Vec<String>,
+    #[serde(default)]
+    pub suggested_string_rules: Vec<SuggestedStringRule>,
+    #[serde(default)]
+    pub suggested_event_calls: Vec<String>,
     pub has_emmyrc: bool,
     pub has_luarc: bool,
+    #[serde(default)]
+    pub has_rules_json: bool,
     pub has_unity_editor_api_stubs: bool,
     pub has_generated_meta: bool,
 }
@@ -232,6 +247,7 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
     let mut root_candidates: BTreeMap<String, usize> = BTreeMap::new();
     let mut detected_oop_factories = BTreeSet::new();
     let mut detected_require_like = BTreeSet::new();
+    let mut string_call_stats: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut uses_cs_namespace = false;
     let mut uses_lua54_syntax = false;
 
@@ -297,6 +313,7 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
                 &content,
                 &mut detected_oop_factories,
                 &mut detected_require_like,
+                &mut string_call_stats,
             );
         }
     }
@@ -353,8 +370,12 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
     let has_emmyrc = workspace_root.join(".emmyrc.json").is_file()
         || workspace_root.join(".emmyrc.lua").is_file();
     let has_luarc = workspace_root.join(".luarc.json").is_file();
+    let has_rules_json = workspace_root.join(".emmy").join("rules.json").is_file();
     let has_unity_editor_api_stubs = workspace_root.join(".emmy").join("unity-api").is_dir();
     let has_generated_meta = workspace_root.join(".emmy").join("generated").is_dir();
+
+    let (suggested_string_rules, suggested_event_calls) =
+        build_suggested_string_rules(&string_call_stats, &detected_require_like);
 
     ProjectDetectionReport {
         workspace_root: workspace_root.to_string_lossy().to_string(),
@@ -371,8 +392,11 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
         require_patterns,
         require_like_functions: detected_require_like.into_iter().collect(),
         detected_oop_factories: detected_oop_factories.into_iter().collect(),
+        suggested_string_rules,
+        suggested_event_calls,
         has_emmyrc,
         has_luarc,
+        has_rules_json,
         has_unity_editor_api_stubs,
         has_generated_meta,
     }
@@ -492,6 +516,7 @@ fn scan_file_patterns(
     content: &str,
     oop_factories: &mut BTreeSet<String>,
     require_like: &mut BTreeSet<String>,
+    string_call_stats: &mut BTreeMap<String, (usize, BTreeSet<String>)>,
 ) {
     let tree = LuaParser::parse(content, ParserConfig::default());
     let chunk = tree.get_chunk_node();
@@ -513,7 +538,221 @@ fn scan_file_patterns(
     }
     for call in chunk.descendants::<LuaCallExpr>() {
         check_require_like_call(&call, require_like);
+        record_string_literal_call(&call, string_call_stats);
     }
+}
+
+fn record_string_literal_call(
+    call: &LuaCallExpr,
+    stats: &mut BTreeMap<String, (usize, BTreeSet<String>)>,
+) {
+    let Some(args) = call.get_args_list() else {
+        return;
+    };
+    let Some(LuaExpr::LiteralExpr(lit)) = args.get_args().next() else {
+        return;
+    };
+    let Some(LuaLiteralToken::String(str_tok)) = lit.get_literal() else {
+        return;
+    };
+    let key = str_tok.get_value();
+    if key.is_empty() || key.len() > 64 || key.contains(' ') || key.contains('\n') {
+        return;
+    }
+
+    let Some(call_name) = extract_simple_call_signature(call) else {
+        return;
+    };
+    let entry = stats
+        .entry(call_name)
+        .or_insert_with(|| (0, BTreeSet::new()));
+    entry.0 += 1;
+    if entry.1.len() < 8 {
+        entry.1.insert(key);
+    }
+}
+
+fn extract_simple_call_signature(call: &LuaCallExpr) -> Option<String> {
+    let prefix = call.get_prefix_expr()?;
+    match prefix {
+        LuaExpr::NameExpr(n) => {
+            let name = n.get_name_text()?;
+            if name.is_empty() { None } else { Some(name) }
+        }
+        LuaExpr::IndexExpr(idx) => {
+            let recv = match idx.get_prefix_expr()? {
+                LuaExpr::NameExpr(n) => n.get_name_text()?,
+                _ => return None,
+            };
+            let member = match idx.get_index_key()? {
+                LuaIndexKey::Name(n) => n.get_name_text().to_string(),
+                _ => return None,
+            };
+            if recv == "self"
+                || recv == "string"
+                || recv == "table"
+                || recv == "math"
+                || recv == "os"
+                || recv == "io"
+                || recv == "debug"
+                || recv == "utf8"
+                || recv == "coroutine"
+                || recv == "CS"
+            {
+                return None;
+            }
+            let sep = if idx.syntax().text().to_string().contains(':') {
+                ":"
+            } else {
+                "."
+            };
+            Some(format!("{}{}{}", recv, sep, member))
+        }
+        _ => None,
+    }
+}
+
+fn build_suggested_string_rules(
+    stats: &BTreeMap<String, (usize, BTreeSet<String>)>,
+    require_like: &BTreeSet<String>,
+) -> (Vec<SuggestedStringRule>, Vec<String>) {
+    let mut rules: Vec<SuggestedStringRule> = Vec::new();
+    let mut events: Vec<(usize, String)> = Vec::new();
+
+    for (call, (count, keys)) in stats {
+        if *count < 2 || keys.is_empty() {
+            continue;
+        }
+        let short = call.rsplit(['.', ':']).next().unwrap_or(call);
+        if short == "require"
+            || require_like.contains(short)
+            || DEFAULT_OOP_FACTORIES.contains(&short)
+            || matches!(
+                short,
+                "print"
+                    | "error"
+                    | "assert"
+                    | "warn"
+                    | "pcall"
+                    | "xpcall"
+                    | "type"
+                    | "tostring"
+                    | "tonumber"
+                    | "format"
+                    | "Log"
+                    | "LogError"
+                    | "LogWarning"
+                    | "LogInfo"
+                    | "LogDebug"
+                    | "localize"
+                    | "Localize"
+                    | "L"
+                    | "T"
+            )
+        {
+            continue;
+        }
+
+        let lower_call = call.to_ascii_lowercase();
+        let lower_short = short.to_ascii_lowercase();
+
+        let is_event_call = lower_call.contains("event")
+            || lower_short.contains("emit")
+            || lower_short.contains("dispatch")
+            || lower_short.contains("fire")
+            || lower_short.contains("subscribe")
+            || lower_short.contains("unsubscribe")
+            || lower_short.contains("notify")
+            || lower_short.contains("broadcast");
+
+        if is_event_call {
+            events.push((*count, call.clone()));
+            continue;
+        }
+
+        // Only suggest object/class lookup rules when keys look like PascalCase/class identifiers
+        // (skip URL/route paths like "game/op", colon keys like "ack:1", or ALL_CAPS config keys).
+        let class_like_keys = keys
+            .iter()
+            .filter(|k| {
+                let first = k.chars().next().unwrap_or(' ');
+                let has_lower = k.chars().any(|c| c.is_ascii_lowercase());
+                first.is_ascii_uppercase()
+                    && has_lower
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .count();
+        if class_like_keys == 0 {
+            continue;
+        }
+
+        let is_ui_call = lower_call.contains("ui")
+            || lower_call.contains("window")
+            || lower_call.contains("dialog")
+            || lower_call.contains("panel")
+            || lower_call.contains("popup")
+            || lower_call.contains("view")
+            || lower_short.starts_with("open")
+            || lower_short.starts_with("show");
+        let is_mgr_call = lower_call.contains("mgr")
+            || lower_call.contains("manager")
+            || lower_call.contains("service")
+            || lower_call.contains("system")
+            || lower_call.contains("ctrl")
+            || lower_call.contains("controller")
+            || lower_call.contains("model")
+            || (lower_short.starts_with("get")
+                && !lower_call.contains("cookie")
+                && !lower_call.contains("playerpref")
+                && !lower_call.contains("storage"));
+
+        if !is_ui_call && !is_mgr_call {
+            continue;
+        }
+
+        let target_templates = if is_ui_call {
+            vec![
+                "{Key}".to_string(),
+                "UI{Key}".to_string(),
+                "{Key}Dialog".to_string(),
+                "{Key}Panel".to_string(),
+                "{Key}View".to_string(),
+                "{Key}Window".to_string(),
+            ]
+        } else if lower_call.contains("ctrl") || lower_call.contains("controller") {
+            vec![
+                "{Key}Controller".to_string(),
+                "{Key}Ctrl".to_string(),
+                "{Key}".to_string(),
+            ]
+        } else if lower_call.contains("service") {
+            vec!["{Key}Service".to_string(), "{Key}".to_string()]
+        } else if lower_call.contains("model") {
+            vec!["{Key}Model".to_string(), "{Key}".to_string()]
+        } else {
+            vec![
+                "{Key}Manager".to_string(),
+                "{Key}Mgr".to_string(),
+                "{Key}Module".to_string(),
+                "{Key}".to_string(),
+            ]
+        };
+
+        rules.push(SuggestedStringRule {
+            call: call.clone(),
+            target_templates,
+            sample_keys: keys.iter().take(5).cloned().collect(),
+            hit_count: *count,
+        });
+    }
+
+    rules.sort_by(|a, b| b.hit_count.cmp(&a.hit_count).then_with(|| a.call.cmp(&b.call)));
+    rules.truncate(12);
+
+    events.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let suggested_events: Vec<String> = events.into_iter().take(10).map(|(_, c)| c).collect();
+
+    (rules, suggested_events)
 }
 
 fn check_factory_call(call: &LuaCallExpr, out: &mut BTreeSet<String>) {

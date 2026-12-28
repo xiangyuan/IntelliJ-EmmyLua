@@ -18,7 +18,8 @@ import java.nio.file.Paths
 data class IndexedSourceLocation(
     val file: String = "",
     val line: Int = 1,
-    val kind: String = ""
+    val kind: String = "",
+    val owner: String? = null
 )
 
 data class SourceIndexData(
@@ -28,7 +29,9 @@ data class SourceIndexData(
     @SerializedName("luaModules")
     val luaModules: Map<String, String> = emptyMap(),
     @SerializedName("memberIndex")
-    val memberIndex: Map<String, List<IndexedSourceLocation>> = emptyMap()
+    val memberIndex: Map<String, List<IndexedSourceLocation>> = emptyMap(),
+    @SerializedName("classMembers")
+    val classMembers: Map<String, List<String>> = emptyMap()
 )
 
 @Service(Service.Level.PROJECT)
@@ -101,6 +104,11 @@ class LuaSourceIndexService(private val project: Project) {
 
     fun resolveMemberCandidates(memberName: String): List<IndexedSourceLocation> {
         return getIndex().memberIndex[memberName].orEmpty()
+    }
+
+    fun getClassMembers(owner: String?): Set<String> {
+        if (owner.isNullOrBlank()) return emptySet()
+        return getIndex().classMembers[owner]?.toSet().orEmpty()
     }
 
     fun isGeneratedStubFile(file: VirtualFile?): Boolean {

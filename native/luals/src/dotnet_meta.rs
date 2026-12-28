@@ -13,15 +13,20 @@ const UNITY_CORE_DLL_NAMES: &[&str] = &[
     "UnityEngine.CoreModule.dll",
     "UnityEngine.UI.dll",
     "UnityEngine.UIModule.dll",
+    "UnityEngine.UIElementsModule.dll",
     "UnityEngine.PhysicsModule.dll",
     "UnityEngine.Physics2DModule.dll",
     "UnityEngine.AnimationModule.dll",
     "UnityEngine.AudioModule.dll",
     "UnityEngine.InputLegacyModule.dll",
+    "UnityEngine.InputSystem.dll",
     "UnityEngine.ParticleSystemModule.dll",
     "UnityEngine.AssetBundleModule.dll",
     "UnityEngine.UnityWebRequestModule.dll",
     "UnityEngine.TextRenderingModule.dll",
+    "UnityEngine.ImageConversionModule.dll",
+    "UnityEngine.JSONSerializeModule.dll",
+    "UnityEngine.ScreenCaptureModule.dll",
     "Unity.TextMeshPro.dll",
 ];
 
@@ -80,7 +85,39 @@ pub fn scan_unity_dotnet_assemblies(
         }
     }
 
-    // 3. Project-local managed plugin DLLs under Assets/Plugins (excluding Editor/native)
+    // 3. HybridCLR / Puerts / HotUpdate compiled hot-reload DLL directories (Unity 2022 / 6000)
+    for hotupdate_rel in [
+        PathBuf::from("HybridCLRData").join("HotUpdateDlls"),
+        PathBuf::from("Assets").join("HotUpdateDlls"),
+        PathBuf::from("Assets").join("HotfixDlls"),
+    ] {
+        let hot_dir = unity_root.join(hotupdate_rel);
+        if !hot_dir.is_dir() {
+            continue;
+        }
+        // Avoid scanning duplicate platform folders: prefer the first platform dir that has DLLs
+        let mut seen_stem_in_hot = BTreeSet::new();
+        for entry in WalkDir::new(&hot_dir).max_depth(3).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".dll") {
+                continue;
+            }
+            if is_skipped_script_assembly(fname, referenced_cs_namespaces) {
+                continue;
+            }
+            if seen_stem_in_hot.insert(fname.to_ascii_lowercase()) {
+                dll_paths.push((path.to_path_buf(), false));
+            }
+        }
+    }
+
+    // 4. Project-local managed plugin DLLs under Assets/Plugins (excluding Editor/native)
     let plugins_dir = unity_root.join("Assets").join("Plugins");
     if plugins_dir.is_dir() {
         for entry in WalkDir::new(&plugins_dir).max_depth(4).into_iter().flatten() {
@@ -480,15 +517,36 @@ fn is_skipped_script_assembly(name: &str, referenced_cs_namespaces: &BTreeSet<St
     {
         return true;
     }
+    // Always keep common Unity 2022/6000 hot-update & scripting bridge assemblies
+    // (Assembly-CSharp, HybridCLR HotUpdate/Hotfix, Puerts, xLua, Game/Engine/Core/UI/Logic).
+    let lower_name = name.to_ascii_lowercase();
+    let is_priority_game_assembly = lower_name.starts_with("assembly-csharp")
+        || lower_name.contains("hotupdate")
+        || lower_name.contains("hotfix")
+        || lower_name.contains("hybridclr")
+        || lower_name.contains("puerts")
+        || lower_name.contains("xlua")
+        || lower_name.starts_with("game")
+        || lower_name.starts_with("engine")
+        || lower_name.starts_with("logic")
+        || lower_name.starts_with("client")
+        || lower_name.starts_with("framework")
+        || lower_name.starts_with("core")
+        || lower_name.starts_with("common")
+        || lower_name.starts_with("shared")
+        || lower_name.starts_with("ui.");
+    if is_priority_game_assembly {
+        return false;
+    }
+
     // If we know the project's Lua `CS.*` namespaces, only load extra third-party script assemblies
     // whose stem matches a referenced namespace (e.g. Spine, DOTween, Cinemachine, etc.)
     if !referenced_cs_namespaces.is_empty() {
-        let lower_name = name.to_ascii_lowercase();
         let referenced = referenced_cs_namespaces.iter().any(|ns| {
             let root = ns.split('.').next().unwrap_or(ns).to_ascii_lowercase();
             root.len() >= 2 && lower_name.contains(&root)
         });
-        if !referenced && !name.starts_with("Game") && !name.starts_with("Engine") {
+        if !referenced {
             return true;
         }
     }
@@ -500,8 +558,15 @@ fn is_noisy_plugin_dll(name: &str, referenced_cs_namespaces: &BTreeSet<String>) 
     if lower.contains("editor") || lower.contains("test") || lower.contains("roslyn") {
         return true;
     }
-    // Always keep popular Unity Lua-bridged runtime plugins (DOTween, Spine, Newtonsoft, etc.)
-    if lower.contains("dotween") || lower.contains("spine") {
+    // Always keep popular Unity Lua/JS/HotUpdate bridged runtime plugins
+    if lower.contains("dotween")
+        || lower.contains("spine")
+        || lower.contains("puerts")
+        || lower.contains("hybridclr")
+        || lower.contains("xlua")
+        || lower.contains("hotupdate")
+        || lower.contains("hotfix")
+    {
         return false;
     }
     if !referenced_cs_namespaces.is_empty() {
@@ -523,14 +588,23 @@ fn find_unity_managed_dir(unity_version: Option<&str>) -> Option<PathBuf> {
     }
 
     if let Some(ver) = unity_version {
-        // macOS Unity Hub
+        if let Ok(hub_root) = std::env::var("UNITY_HUB_EDITOR_DIR") {
+            let base = PathBuf::from(hub_root).join(ver);
+            candidates.push(base.join("Unity.app/Contents/Managed"));
+            candidates.push(base.join("Editor/Data/Managed"));
+        }
+        // macOS Unity Hub (supports Unity 2020/2021/2022/6000.x)
         candidates.push(PathBuf::from(format!(
             "/Applications/Unity/Hub/Editor/{}/Unity.app/Contents/Managed",
             ver
         )));
-        // Windows Unity Hub
+        // Windows Unity Hub (C: and D: drives)
         candidates.push(PathBuf::from(format!(
             "C:/Program Files/Unity/Hub/Editor/{}/Editor/Data/Managed",
+            ver
+        )));
+        candidates.push(PathBuf::from(format!(
+            "D:/Program Files/Unity/Hub/Editor/{}/Editor/Data/Managed",
             ver
         )));
         // Linux Unity Hub

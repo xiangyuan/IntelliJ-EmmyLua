@@ -187,10 +187,14 @@ project(":") {
 
     dependencies {
         implementation(fileTree(baseDir = "libs") { include("*.jar") })
-        implementation("com.google.code.gson:gson:2.8.6")
+        // IntelliJ Platform already bundles `intellij.libraries.gson`; using compileOnly prevents
+        // dual-classloader Gson splits with `intellij.platform.lsp` (`lsp4j`).
+        compileOnly("com.google.code.gson:gson:2.8.6")
         implementation("org.scala-sbt.ipcsocket:ipcsocket:1.3.0")
         implementation("org.luaj:luaj-jse:3.0.1")
-        implementation("org.eclipse.mylyn.github:org.eclipse.egit.github.core:2.1.5")
+        implementation("org.eclipse.mylyn.github:org.eclipse.egit.github.core:2.1.5") {
+            exclude(group = "com.google.code.gson", module = "gson")
+        }
         implementation("com.jgoodies:forms:1.2.1")
         intellijPlatform {
             intellijIdea(buildVersionData.ideaSDKShortVersion)

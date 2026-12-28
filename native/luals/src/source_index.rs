@@ -21,6 +21,10 @@ pub struct SourceLocation {
     /// Symbol category: `cs_class`, `cs_method`, `cs_field`, `lua_class`, `lua_method`,
     /// `lua_field`, `proto_message`, `proto_enum`, `config_table`, `prefab_node`
     pub kind: String,
+    /// Optional owning class/type name (e.g. `Player` or `CS.MyGame.CombatUtil`) used to
+    /// rank fallback cross-file Go-To-Definition candidates by duck-type member overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl SourceLocation {
@@ -29,7 +33,16 @@ impl SourceLocation {
             file: file.into(),
             line: line.max(1),
             kind: kind.into(),
+            owner: None,
         }
+    }
+
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        let own = owner.into();
+        if !own.is_empty() {
+            self.owner = Some(own);
+        }
+        self
     }
 
     pub fn format_marker(&self) -> String {
@@ -52,7 +65,7 @@ pub struct SourceIndex {
     /// String-rule / lookup key -> source location
     /// Examples:
     ///   `GetMgr:Bag` -> `src/BagManager.lua:1`
-    ///   `FindUI:Root/Btn_Start` -> `Assets/UI/MainPanel.prefab:42`
+    ///   `UI:Root/Btn_Start` -> `Assets/UI/MainPanel.prefab:42`
     pub string_targets: BTreeMap<String, SourceLocation>,
 
     /// Lua module name (`game.Animal` or `Animal`) -> workspace-relative file path
@@ -60,6 +73,10 @@ pub struct SourceIndex {
 
     /// Short member/method name -> candidate locations (for fallback cross-file jump)
     pub member_index: BTreeMap<String, Vec<SourceLocation>>,
+
+    /// Owning class/type name -> known field & method names (for duck-type fallback ranking)
+    #[serde(default)]
+    pub class_members: BTreeMap<String, Vec<String>>,
 }
 
 impl SourceIndex {
@@ -73,9 +90,28 @@ impl SourceIndex {
 
     pub fn register_member(&mut self, short_name: impl Into<String>, loc: SourceLocation) {
         let entry = self.member_index.entry(short_name.into()).or_default();
-        if !entry.contains(&loc) && entry.len() < 16 {
+        if !entry.contains(&loc) && entry.len() < 24 {
             entry.push(loc);
         }
+    }
+
+    pub fn register_class_members<I, S>(&mut self, class_name: impl Into<String>, members: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let key = class_name.into();
+        if key.is_empty() {
+            return;
+        }
+        let entry = self.class_members.entry(key).or_default();
+        for m in members {
+            let ms = m.into();
+            if !ms.is_empty() && !entry.contains(&ms) {
+                entry.push(ms);
+            }
+        }
+        entry.sort();
     }
 
     pub fn register_string_target(&mut self, key: impl Into<String>, loc: SourceLocation) {
@@ -86,6 +122,26 @@ impl SourceIndex {
         self.lua_modules
             .entry(module_name.into())
             .or_insert_with(|| rel_path.into());
+    }
+
+    pub fn merge_from(&mut self, other: &SourceIndex) {
+        for (k, v) in &other.symbols {
+            self.symbols.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.string_targets {
+            self.string_targets.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.lua_modules {
+            self.lua_modules.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, locs) in &other.member_index {
+            for loc in locs {
+                self.register_member(k.clone(), loc.clone());
+            }
+        }
+        for (cls, members) in &other.class_members {
+            self.register_class_members(cls.clone(), members.iter().cloned());
+        }
     }
 
     pub fn write_to(&self, out_dir: &Path) -> Result<bool, std::io::Error> {

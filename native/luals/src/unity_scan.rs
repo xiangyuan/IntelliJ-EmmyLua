@@ -33,19 +33,35 @@ pub struct CsMethodOverload {
 }
 
 #[derive(Debug, Default, Clone)]
+pub struct CsDocComment {
+    pub summary: Option<String>,
+    pub params: BTreeMap<String, String>,
+    pub returns: Option<String>,
+}
+
+impl CsDocComment {
+    fn is_empty(&self) -> bool {
+        self.summary.is_none() && self.params.is_empty() && self.returns.is_none()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct CsTypeMeta {
     pub full_name: String,
     pub base_type: Option<String>,
     pub is_enum: bool,
     pub is_xlua_wrapped: bool,
     pub source_loc: Option<SourceLocation>,
+    pub doc: Option<String>,
     pub fields: BTreeMap<String, String>,
     pub static_fields: BTreeMap<String, String>,
     pub field_locs: BTreeMap<String, SourceLocation>,
+    pub field_docs: BTreeMap<String, String>,
     pub constructors: Vec<CsMethodOverload>,
     pub methods: BTreeMap<String, Vec<CsMethodOverload>>,
     pub static_methods: BTreeMap<String, Vec<CsMethodOverload>>,
     pub method_locs: BTreeMap<String, SourceLocation>,
+    pub method_docs: BTreeMap<String, CsDocComment>,
 }
 
 pub fn scan_unity_xlua(
@@ -126,17 +142,25 @@ pub fn scan_unity_xlua_with_index(
     for meta in types.values() {
         let cs_class = format!("CS.{}", meta.full_name);
         if let Some(loc) = &meta.source_loc {
-            source_index.register_symbol_overwrite(&cs_class, loc.clone());
+            source_index.register_symbol_overwrite(&cs_class, loc.clone().with_owner(&cs_class));
             cs_source_locations += 1;
         }
+        let mut owned_members: Vec<String> = Vec::new();
         for (fname, floc) in &meta.field_locs {
-            source_index.register_symbol_overwrite(format!("{}.{}", cs_class, fname), floc.clone());
+            let owned = floc.clone().with_owner(&cs_class);
+            source_index.register_symbol_overwrite(format!("{}.{}", cs_class, fname), owned);
+            owned_members.push(fname.clone());
             cs_source_locations += 1;
         }
         for (mname, mloc) in &meta.method_locs {
-            source_index.register_symbol_overwrite(format!("{}.{}", cs_class, mname), mloc.clone());
-            source_index.register_member(mname, mloc.clone());
+            let owned = mloc.clone().with_owner(&cs_class);
+            source_index.register_symbol_overwrite(format!("{}.{}", cs_class, mname), owned.clone());
+            source_index.register_member(mname, owned);
+            owned_members.push(mname.clone());
             cs_source_locations += 1;
+        }
+        if !owned_members.is_empty() {
+            source_index.register_class_members(&cs_class, owned_members);
         }
     }
 
@@ -167,7 +191,7 @@ pub fn scan_unity_xlua_with_index(
     })
 }
 
-fn collect_lua_referenced_cs_prefixes(workspace_root: &Path) -> BTreeSet<String> {
+pub fn collect_lua_referenced_cs_prefixes(workspace_root: &Path) -> BTreeSet<String> {
     let mut prefixes = BTreeSet::new();
     for path in collect_workspace_lua_files(workspace_root) {
         let Ok(content) = fs::read_to_string(&path) else {
@@ -355,7 +379,8 @@ fn parse_xlua_wrap_file(content: &str, types: &mut BTreeMap<String, CsTypeMeta>)
     }
 }
 
-/// Scans project C# scripts to record exact `file:line` source locations for Go-To-Definition
+/// Scans project C# scripts to record exact `file:line` source locations for Go-To-Definition,
+/// extract C# XML doc comments (`/// <summary>`, `<param>`, `<returns>`) for Lua hover docs,
 /// AND extract member signatures even when DLLs haven't been compiled yet.
 fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<String, CsTypeMeta>) {
     let mut current_namespace = String::new();
@@ -363,6 +388,7 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
     let mut type_brace_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
     let mut pending_xlua_attr = false;
+    let mut pending_xml_doc_lines: Vec<String> = Vec::new();
     let is_editor_script = rel_path.contains("/Editor/") || rel_path.starts_with("Editor/");
     if is_editor_script {
         return;
@@ -370,17 +396,52 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
 
     for (line_idx, raw_line) in content.lines().enumerate() {
         let line_no = line_idx + 1;
+        let trimmed_raw = raw_line.trim();
+
+        // Capture C# XML documentation comments (`/// ...`) directly preceding declarations
+        if let Some(doc_rest) = trimmed_raw.strip_prefix("///") {
+            pending_xml_doc_lines.push(doc_rest.trim().to_string());
+            continue;
+        }
+
+        if trimmed_raw.is_empty() {
+            // Blank line separates detached comment blocks from declarations
+            if !pending_xlua_attr {
+                pending_xml_doc_lines.clear();
+            }
+            continue;
+        }
+
+        // Preserve pending XML doc across C# attributes (`[LuaCallCSharp]`, `[SerializeField]`, etc.)
+        if trimmed_raw.starts_with('[') && trimmed_raw.ends_with(']') {
+            if trimmed_raw.contains("LuaCallCSharp")
+                || trimmed_raw.contains("CSharpCallLua")
+                || trimmed_raw.contains("Hotfix")
+                || trimmed_raw.contains("GCOptimize")
+                || trimmed_raw.contains("Puerts.Typing")
+                || trimmed_raw.contains("[Typing]")
+            {
+                pending_xlua_attr = true;
+            }
+            continue;
+        }
+
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
 
-        if line.contains("[LuaCallCSharp") || line.contains("[XLua.LuaCallCSharp") {
+        if line.contains("[LuaCallCSharp")
+            || line.contains("[XLua.LuaCallCSharp")
+            || line.contains("[Hotfix")
+            || line.contains("[Puerts.Typing")
+        {
             pending_xlua_attr = true;
         }
 
         if let Some(ns) = parse_namespace_decl(line) {
             current_namespace = ns;
+            pending_xml_doc_lines.clear();
         }
 
         if current_type.is_none() {
@@ -392,6 +453,8 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
                 };
                 let already_from_dll = types.contains_key(&full_name);
                 let was_xlua_attr = pending_xlua_attr;
+                let parsed_doc = parse_cs_xml_doc(&pending_xml_doc_lines);
+                pending_xml_doc_lines.clear();
                 let should_capture = already_from_dll
                     || was_xlua_attr
                     || kind == "enum"
@@ -420,6 +483,9 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
                     entry.is_enum = entry.is_enum || kind == "enum";
                     entry.is_xlua_wrapped = entry.is_xlua_wrapped || was_xlua_attr;
                     entry.source_loc = Some(SourceLocation::new(rel_path, line_no, "cs_class"));
+                    if entry.doc.is_none() && parsed_doc.summary.is_some() {
+                        entry.doc = parsed_doc.summary;
+                    }
                     current_type = Some(full_name);
                     type_brace_depth = brace_depth + 1;
                 }
@@ -428,12 +494,18 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
             && brace_depth == type_brace_depth
         {
             if let Some(meta) = types.get_mut(active_type) {
+                let parsed_doc = parse_cs_xml_doc(&pending_xml_doc_lines);
+                pending_xml_doc_lines.clear();
                 if meta.is_enum {
-                    parse_enum_members(line, rel_path, line_no, meta);
+                    parse_enum_members(line, rel_path, line_no, parsed_doc.summary.as_deref(), meta);
                 } else {
-                    parse_cs_member_line(line, &current_namespace, rel_path, line_no, meta);
+                    parse_cs_member_line(line, &current_namespace, rel_path, line_no, parsed_doc, meta);
                 }
+            } else {
+                pending_xml_doc_lines.clear();
             }
+        } else if !line.starts_with('{') && !line.starts_with('}') {
+            pending_xml_doc_lines.clear();
         }
 
         for ch in line.chars() {
@@ -443,12 +515,149 @@ fn parse_cs_source_file(content: &str, rel_path: &str, types: &mut BTreeMap<Stri
                     brace_depth -= 1;
                     if current_type.is_some() && brace_depth < type_brace_depth {
                         current_type = None;
+                        pending_xml_doc_lines.clear();
                     }
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn parse_cs_xml_doc(lines: &[String]) -> CsDocComment {
+    if lines.is_empty() {
+        return CsDocComment::default();
+    }
+    let joined = lines.join("\n");
+    let mut doc = CsDocComment::default();
+
+    // Extract `<summary>...</summary>` (or fall back to plain `///` lines if no XML tags)
+    if let Some(summary_raw) = extract_xml_tag_body(&joined, "summary") {
+        let cleaned = clean_xml_doc_text(&summary_raw);
+        if !cleaned.is_empty() {
+            doc.summary = Some(cleaned);
+        }
+    } else if !joined.contains('<') {
+        let cleaned = clean_xml_doc_text(&joined);
+        if !cleaned.is_empty() {
+            doc.summary = Some(cleaned);
+        }
+    }
+
+    // Extract `<returns>...</returns>`
+    if let Some(ret_raw) = extract_xml_tag_body(&joined, "returns") {
+        let cleaned = clean_xml_doc_text(&ret_raw);
+        if !cleaned.is_empty() {
+            doc.returns = Some(cleaned);
+        }
+    }
+
+    // Extract all `<param name="foo">...</param>`
+    let mut cursor = 0usize;
+    while let Some(rel_start) = joined[cursor..].find("<param ") {
+        let tag_start = cursor + rel_start;
+        let Some(rel_tag_end) = joined[tag_start..].find('>') else {
+            break;
+        };
+        let tag_header = &joined[tag_start..tag_start + rel_tag_end];
+        let body_start = tag_start + rel_tag_end + 1;
+        let Some(rel_close) = joined[body_start..].find("</param>") else {
+            break;
+        };
+        let body = &joined[body_start..body_start + rel_close];
+        if let Some(pname) = extract_xml_attr(tag_header, "name") {
+            let cleaned = clean_xml_doc_text(body);
+            if !pname.is_empty() && !cleaned.is_empty() {
+                doc.params.insert(pname, cleaned);
+            }
+        }
+        cursor = body_start + rel_close + "</param>".len();
+    }
+
+    doc
+}
+
+fn extract_xml_tag_body(text: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    Some(text[start..start + end].to_string())
+}
+
+fn extract_xml_attr(tag_header: &str, attr: &str) -> Option<String> {
+    let pat_dq = format!("{}=\"", attr);
+    if let Some(idx) = tag_header.find(&pat_dq) {
+        let rest = &tag_header[idx + pat_dq.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    let pat_sq = format!("{}='", attr);
+    if let Some(idx) = tag_header.find(&pat_sq) {
+        let rest = &tag_header[idx + pat_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    None
+}
+
+fn clean_xml_doc_text(raw: &str) -> String {
+    // Convert `<see cref="Foo.Bar"/>` -> `` `Foo.Bar` `` and `<c>x</c>` -> `` `x` ``
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<see ") {
+        let Some(rel_end) = s[start..].find("/>") else {
+            break;
+        };
+        let tag = &s[start..start + rel_end + 2];
+        let replacement = extract_xml_attr(tag, "cref")
+            .map(|c| format!("`{}`", c.trim_start_matches("T:").trim_start_matches("M:")))
+            .unwrap_or_default();
+        s.replace_range(start..start + rel_end + 2, &replacement);
+    }
+    while let Some(start) = s.find("<paramref ") {
+        let Some(rel_end) = s[start..].find("/>") else {
+            break;
+        };
+        let tag = &s[start..start + rel_end + 2];
+        let replacement = extract_xml_attr(tag, "name")
+            .map(|c| format!("`{}`", c))
+            .unwrap_or_default();
+        s.replace_range(start..start + rel_end + 2, &replacement);
+    }
+    s = s
+        .replace("<c>", "`")
+        .replace("</c>", "`")
+        .replace("<para>", "\n")
+        .replace("</para>", "\n");
+
+    // Strip any remaining XML tags cleanly
+    let mut no_tags = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => no_tags.push(ch),
+            _ => {}
+        }
+    }
+
+    let decoded = no_tags
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+
+    let cleaned_lines: Vec<String> = decoded
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    cleaned_lines.join("\n")
 }
 
 fn parse_namespace_decl(line: &str) -> Option<String> {
@@ -502,12 +711,19 @@ fn parse_type_decl(line: &str) -> Option<(&'static str, String, Option<String>)>
     None
 }
 
-fn parse_enum_members(line: &str, rel_path: &str, line_no: usize, meta: &mut CsTypeMeta) {
+fn parse_enum_members(
+    line: &str,
+    rel_path: &str,
+    line_no: usize,
+    summary: Option<&str>,
+    meta: &mut CsTypeMeta,
+) {
     let cleaned = line.trim_matches(|c| c == '{' || c == '}').trim();
     if cleaned.is_empty() || cleaned.starts_with('[') {
         return;
     }
-    for part in cleaned.split(',') {
+    let parts: Vec<&str> = cleaned.split(',').filter(|p| !p.trim().is_empty()).collect();
+    for part in &parts {
         let ident = part.split('=').next().map(str::trim).unwrap_or("");
         if is_valid_ident(ident) {
             meta.static_fields
@@ -516,6 +732,13 @@ fn parse_enum_members(line: &str, rel_path: &str, line_no: usize, meta: &mut CsT
             meta.field_locs
                 .entry(ident.to_string())
                 .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_field"));
+            if parts.len() == 1
+                && let Some(doc) = summary
+            {
+                meta.field_docs
+                    .entry(ident.to_string())
+                    .or_insert_with(|| doc.to_string());
+            }
         }
     }
 }
@@ -525,6 +748,7 @@ fn parse_cs_member_line(
     ns: &str,
     rel_path: &str,
     line_no: usize,
+    doc: CsDocComment,
     meta: &mut CsTypeMeta,
 ) {
     if !line.starts_with("public ") {
@@ -573,6 +797,9 @@ fn parse_cs_member_line(
             meta.method_locs
                 .entry(method_name.to_string())
                 .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_method"));
+            if !doc.is_empty() {
+                meta.method_docs.entry(method_name.to_string()).or_insert(doc);
+            }
 
             let return_type = map_cs_return_type(raw_ret, ns);
             let params = parse_cs_params(params_str, ns);
@@ -606,6 +833,9 @@ fn parse_cs_member_line(
         meta.field_locs
             .entry(field_name.to_string())
             .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_field"));
+        if let Some(summary) = doc.summary {
+            meta.field_docs.entry(field_name.to_string()).or_insert(summary);
+        }
         let lua_ty = map_cs_type_to_lua(field_type, ns);
         if is_static {
             meta.static_fields.entry(field_name.to_string()).or_insert(lua_ty);
@@ -777,6 +1007,9 @@ fn render_unity_xlua_meta(
             out.push_str(&loc.format_marker());
             out.push('\n');
         }
+        if let Some(doc) = &meta.doc {
+            emit_lua_doc_lines(&mut out, doc);
+        }
         if let Some(base) = &meta.base_type {
             out.push_str(&format!("---@class {} : CS.{}\n", cs_class, base));
         } else {
@@ -787,14 +1020,24 @@ fn render_unity_xlua_meta(
                 out.push_str(&floc.format_marker());
                 out.push('\n');
             }
-            out.push_str(&format!("---@field {} {}\n", fname, fty));
+            if let Some(fdoc) = meta.field_docs.get(fname) {
+                let one_line = fdoc.replace('\n', " ");
+                out.push_str(&format!("---@field {} {} {}\n", fname, fty, one_line));
+            } else {
+                out.push_str(&format!("---@field {} {}\n", fname, fty));
+            }
         }
         for (fname, fty) in &meta.static_fields {
             if let Some(floc) = meta.field_locs.get(fname) {
                 out.push_str(&floc.format_marker());
                 out.push('\n');
             }
-            out.push_str(&format!("---@field {} {}\n", fname, fty));
+            if let Some(fdoc) = meta.field_docs.get(fname) {
+                let one_line = fdoc.replace('\n', " ");
+                out.push_str(&format!("---@field {} {} {}\n", fname, fty, one_line));
+            } else {
+                out.push_str(&format!("---@field {} {}\n", fname, fty));
+            }
         }
         for ctor in &meta.constructors {
             let pstr: Vec<String> = ctor
@@ -810,18 +1053,37 @@ fn render_unity_xlua_meta(
         }
         out.push_str(&format!("{} = {{}}\n", cs_class));
 
-        emit_cs_methods(&mut out, &cs_class, false, &meta.methods, &meta.method_locs);
+        emit_cs_methods(
+            &mut out,
+            &cs_class,
+            false,
+            &meta.methods,
+            &meta.method_locs,
+            &meta.method_docs,
+        );
         emit_cs_methods(
             &mut out,
             &cs_class,
             true,
             &meta.static_methods,
             &meta.method_locs,
+            &meta.method_docs,
         );
         out.push('\n');
     }
 
     out
+}
+
+fn emit_lua_doc_lines(out: &mut String, doc: &str) {
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            out.push_str("--- ");
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
 }
 
 fn emit_cs_methods(
@@ -830,6 +1092,7 @@ fn emit_cs_methods(
     is_static: bool,
     methods: &BTreeMap<String, Vec<CsMethodOverload>>,
     method_locs: &BTreeMap<String, SourceLocation>,
+    method_docs: &BTreeMap<String, CsDocComment>,
 ) {
     let sep = if is_static { "." } else { ":" };
     for (mname, overloads) in methods {
@@ -839,6 +1102,10 @@ fn emit_cs_methods(
         if let Some(loc) = method_locs.get(mname) {
             out.push_str(&loc.format_marker());
             out.push('\n');
+        }
+        let doc = method_docs.get(mname);
+        if let Some(summary) = doc.and_then(|d| d.summary.as_deref()) {
+            emit_lua_doc_lines(out, summary);
         }
         for extra in overloads.iter().skip(1) {
             let mut sig_parts = Vec::new();
@@ -866,11 +1133,22 @@ fn emit_cs_methods(
             if pname == "..." {
                 out.push_str(&format!("---@vararg {}\n", pty));
             } else {
-                out.push_str(&format!("---@param {} {}\n", pname, pty));
+                let raw_name = pname.trim_end_matches('?');
+                if let Some(pdoc) = doc.and_then(|d| d.params.get(raw_name)) {
+                    let one_line = pdoc.replace('\n', " ");
+                    out.push_str(&format!("---@param {} {} {}\n", pname, pty, one_line));
+                } else {
+                    out.push_str(&format!("---@param {} {}\n", pname, pty));
+                }
             }
         }
         if let Some(ret) = &primary.return_type {
-            out.push_str(&format!("---@return {}\n", ret));
+            if let Some(rdoc) = doc.and_then(|d| d.returns.as_deref()) {
+                let one_line = rdoc.replace('\n', " ");
+                out.push_str(&format!("---@return {} {}\n", ret, one_line));
+            } else {
+                out.push_str(&format!("---@return {}\n", ret));
+            }
         }
         let arg_names: Vec<String> = primary
             .params

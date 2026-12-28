@@ -121,8 +121,11 @@ private class LuaLspFindUsagesHandler(element: PsiElement) : FindUsagesHandler(e
         return ReadAction.compute<Boolean, RuntimeException> {
             val psiManager = PsiManager.getInstance(project)
             val docManager = FileDocumentManager.getInstance()
+            val sourceIndex = com.tang.intellij.lua.lsp.LuaSourceIndexService.getInstance(project)
+            val originIsStub = sourceIndex.isGeneratedStubFile(vFile)
             for (loc in refs) {
                 if (!loc.file.isValid) continue
+                if (!originIsStub && sourceIndex.isGeneratedStubFile(loc.file)) continue
                 if (isDeclaration && loc.file == vFile && loc.startLine == line && loc.startCharacter == col) {
                     continue
                 }

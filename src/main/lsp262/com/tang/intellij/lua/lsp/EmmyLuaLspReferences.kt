@@ -76,8 +76,11 @@ object LuaLspCodeLensShowReferencesHelper {
         val originPos = args.getOrNull(1)?.let(::parsePosition) ?: Position(0, 0)
 
         val parsedRawLocations = args.getOrNull(2)?.let { parseLocations(lspClient, it) }
+        val sourceIndex = LuaSourceIndexService.getInstance(project)
+        val originIsStub = sourceIndex.isGeneratedStubFile(originFile)
         val precomputedLocations = parsedRawLocations?.let { locs ->
-            filterAndDeduplicateLocations(locs, originFile, originPos, command.title)
+            val userOnly = if (originIsStub) locs else locs.filterNot { sourceIndex.isGeneratedStubFile(it.file) }
+            filterAndDeduplicateLocations(userOnly, originFile, originPos, command.title)
         }
 
         log.info(
@@ -440,11 +443,14 @@ class LuaLspCodeLensUsageSearcher : UsageSearcher {
                 }
 
                 var emitted = 0
+                val sourceIndex = LuaSourceIndexService.getInstance(project)
+                val originIsStub = sourceIndex.isGeneratedStubFile(target.originFile)
                 val completed = ReadAction.compute<Boolean, RuntimeException> {
                     val psiManager = PsiManager.getInstance(project)
                     val docManager = FileDocumentManager.getInstance()
                     for (loc in locations) {
                         if (!loc.file.isValid) continue
+                        if (!originIsStub && sourceIndex.isGeneratedStubFile(loc.file)) continue
                         val psiFile = psiManager.findFile(loc.file) ?: continue
                         val doc = docManager.getDocument(loc.file) ?: continue
                         val range = LuaLspCodeLensShowReferencesHelper.toSafeTextRange(doc, loc) ?: continue

@@ -175,13 +175,23 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
                 }
             }
 
-            // Fallback: unannotated receiver `param:Move()` -> find real cross-file method declarations
-            val candidates = sourceIndex.resolveMemberCandidates(identText)
+            // Fallback: unannotated receiver `param:Move()` -> rank cross-file method declarations
+            // by current-file import/require links, duck-typed receiver member overlap, receiver
+            // naming hints, and directory locality so high-frequency names (`Init`, `Refresh`) stay sharp!
+            val rawCandidates = sourceIndex.resolveMemberCandidates(identText)
                 .filterNot {
                     it.file == currentRel && doc != null && effectiveOffset >= 0 &&
                         it.line == doc.getLineNumber(effectiveOffset) + 1
                 }
-            val resolved = candidates
+            val rankedCandidates = rankAndPruneMemberCandidates(
+                candidates = rawCandidates,
+                psiFile = psiFile,
+                anchorExpr = indexExpr,
+                receiverText = prefixText,
+                currentRel = currentRel,
+                sourceIndex = sourceIndex
+            )
+            val resolved = rankedCandidates
                 .mapNotNull { sourceIndex.resolveToPsiElement(it)?.let(::liftToNavigableDeclaration) }
                 .distinct()
             if (resolved.isNotEmpty()) {
@@ -244,6 +254,139 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
             }
         }
         return if (parent is LuaNameExpr || parent is LuaIndexExpr) parent else leaf
+    }
+
+    private fun rankAndPruneMemberCandidates(
+        candidates: List<IndexedSourceLocation>,
+        psiFile: com.intellij.psi.PsiFile,
+        anchorExpr: LuaIndexExpr,
+        receiverText: String,
+        currentRel: String?,
+        sourceIndex: LuaSourceIndexService
+    ): List<IndexedSourceLocation> {
+        if (candidates.size <= 1) return candidates
+
+        val importedFiles = collectImportedFiles(psiFile, sourceIndex)
+        val duckMembers = collectReceiverMemberUsages(anchorExpr, receiverText, psiFile)
+        val receiverTokens = extractReceiverHintTokens(receiverText)
+        val currentDir = currentRel?.substringBeforeLast('/', "")
+        val currentTopDir = currentRel?.substringBefore('/', "")
+
+        val scored = candidates.map { loc ->
+            var score = 0
+
+            // 1. Strongest signal: candidate file is explicitly imported/required in current file
+            if (loc.file in importedFiles) {
+                score += 100
+            }
+
+            // 2. Duck-typing structural match: how many other fields/methods accessed on `receiver`
+            //    in this function also exist on `loc.owner`?
+            val ownerMembers = sourceIndex.getClassMembers(loc.owner)
+            if (ownerMembers.isNotEmpty() && duckMembers.isNotEmpty()) {
+                val overlap = duckMembers.count { it in ownerMembers }
+                score += (overlap * 40).coerceAtMost(200)
+            }
+
+            // 3. Receiver variable name hint (e.g., `bag:AddItem`, `self._controller:Init`)
+            val ownerLower = (loc.owner ?: loc.file.substringAfterLast('/').substringBefore('.')).lowercase()
+            val fileStemLower = loc.file.substringAfterLast('/').substringBefore('.').lowercase()
+            for (tok in receiverTokens) {
+                when {
+                    ownerLower == tok || fileStemLower == tok -> score += 45
+                    ownerLower.endsWith(tok) || fileStemLower.endsWith(tok) ||
+                        ownerLower.startsWith(tok) || fileStemLower.startsWith(tok) -> score += 30
+                    ownerLower.contains(tok) || fileStemLower.contains(tok) -> score += 15
+                }
+            }
+
+            // 4. Directory / module locality
+            if (!currentDir.isNullOrEmpty() && loc.file.substringBeforeLast('/', "") == currentDir) {
+                score += 20
+            } else if (!currentTopDir.isNullOrEmpty() && loc.file.substringBefore('/', "") == currentTopDir) {
+                score += 8
+            }
+
+            loc to score
+        }.sortedByDescending { it.second }
+
+        val topScore = scored.first().second
+        if (topScore <= 0) {
+            return scored.take(6).map { it.first }
+        }
+
+        // If the top candidate clearly beats all others by a decisive margin (e.g. imported + duck-type match),
+        // jump directly without popping up a noisy chooser!
+        if (scored.size >= 2 && topScore >= 80 && topScore >= scored[1].second * 2) {
+            return listOf(scored.first().first)
+        }
+
+        // Otherwise keep only candidates within a tight band of the top score (max 6)
+        val threshold = (topScore * 60 / 100).coerceAtLeast(1)
+        val filtered = scored.filter { it.second >= threshold }.take(6).map { it.first }
+        return if (filtered.isNotEmpty()) filtered else scored.take(6).map { it.first }
+    }
+
+    private fun collectImportedFiles(
+        psiFile: com.intellij.psi.PsiFile,
+        sourceIndex: LuaSourceIndexService
+    ): Set<String> {
+        val result = HashSet<String>()
+        val calls = PsiTreeUtil.findChildrenOfType(psiFile, LuaCallExpr::class.java)
+        for (call in calls) {
+            val callKey = extractCallName(call) ?: continue
+            val shortCall = callKey.substringAfterLast('.').substringAfterLast(':')
+            if (!LuaSettings.isRequireLikeFunctionName(shortCall) &&
+                shortCall !in setOf("require", "import", "include", "dofile", "LoadLua")
+            ) {
+                continue
+            }
+            val firstArg = PsiTreeUtil.findChildOfType(call.args, LuaLiteralExpr::class.java) ?: continue
+            if (firstArg.kind == LuaLiteralKind.String) {
+                val modName = firstArg.stringValue
+                if (modName.isNotEmpty()) {
+                    sourceIndex.resolveLuaModule(modName)?.let { result.add(it) }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun collectReceiverMemberUsages(
+        anchorExpr: LuaIndexExpr,
+        receiverText: String,
+        psiFile: com.intellij.psi.PsiFile
+    ): Set<String> {
+        val normalizedRecv = receiverText.replace(Regex("\\s+"), "")
+        if (normalizedRecv.isEmpty()) return emptySet()
+        val scope: PsiElement = PsiTreeUtil.getParentOfType(anchorExpr, LuaFuncBody::class.java) ?: psiFile
+        val members = HashSet<String>()
+        val indices = PsiTreeUtil.findChildrenOfType(scope, LuaIndexExpr::class.java)
+        for (idx in indices) {
+            val pText = idx.prefixExpr.text.replace(Regex("\\s+"), "")
+            if (pText == normalizedRecv) {
+                idx.name?.let { if (it.isNotEmpty()) members.add(it) }
+            }
+        }
+        return members
+    }
+
+    private fun extractReceiverHintTokens(receiverText: String): List<String> {
+        val tail = receiverText.substringAfterLast('.').substringAfterLast(':').trim()
+        val cleaned = tail.trimStart('_')
+        if (cleaned.length < 3 || cleaned == "self" || cleaned == "obj" || cleaned == "item") {
+            return emptyList()
+        }
+        val tokens = linkedSetOf(cleaned.lowercase())
+        // Split camelCase / snake_case segments >= 3 chars (e.g. `bagMgr` -> `bag`, `mgr`)
+        val split = cleaned.replace(Regex("([a-z])([A-Z])"), "$1_$2").split('_')
+        for (part in split) {
+            val p = part.lowercase()
+            if (p.length >= 3 && p !in setOf("mgr", "get", "set", "the", "cur", "tmp", "val", "var")) {
+                tokens.add(p)
+            }
+        }
+        return tokens.toList()
     }
 
     private fun extractCallName(callExpr: LuaCallExpr): String? {

@@ -3,9 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr, LuaDocTagParam,
-    LuaDocTagType, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat,
-    LuaParser, LuaVarExpr, ParserConfig,
+    LuaAssignStat, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr, LuaExpr, LuaFuncStat,
+    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaParser, LuaVarExpr, ParserConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,25 +37,34 @@ pub struct StaticInferReport {
     pub changed: bool,
 }
 
-#[derive(Debug, Clone)]
-struct MethodSignatureTarget {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodSignatureTarget {
     #[allow(dead_code)]
-    class_name: String,
+    pub class_name: String,
     #[allow(dead_code)]
-    method_name: String,
-    is_colon: bool,
-    params: Vec<String>,
-    annotated_params: BTreeSet<String>,
-    source_file: String,
-    source_line: usize,
+    pub method_name: String,
+    pub is_colon: bool,
+    pub params: Vec<String>,
+    pub annotated_params: BTreeSet<String>,
+    pub source_file: String,
+    pub source_line: usize,
     /// Duck-typing usage evidence extracted from inside the method body
-    param_usages: BTreeMap<String, ParamUsageEvidence>,
+    pub param_usages: BTreeMap<String, ParamUsageEvidence>,
 }
 
-#[derive(Debug, Default, Clone)]
-struct ParamUsageEvidence {
-    fields: BTreeMap<String, String>,
-    methods: BTreeSet<String>,
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParamUsageEvidence {
+    pub fields: BTreeMap<String, String>,
+    pub methods: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedStaticFileFacts {
+    pub method_targets: Vec<((String, String), MethodSignatureTarget)>,
+    pub call_sites: Vec<ObservedCallSite>,
 }
 
 const MAX_CALL_SITE_UNION_TYPES: usize = 4;
@@ -78,6 +86,31 @@ pub fn run_static_parameter_inference(
     known_classes: &[SynthesizedClass],
     rules_cfg: &WorkspaceRulesConfig,
 ) -> Result<StaticInferReport, std::io::Error> {
+    let mut empty_cache = BTreeMap::new();
+    let empty_stamps = BTreeMap::new();
+    run_static_parameter_inference_incremental(
+        workspace_root,
+        out_dir,
+        known_classes,
+        rules_cfg,
+        &empty_stamps,
+        &mut empty_cache,
+        true,
+    )
+}
+
+pub fn run_static_parameter_inference_incremental(
+    workspace_root: &Path,
+    out_dir: &Path,
+    known_classes: &[SynthesizedClass],
+    rules_cfg: &WorkspaceRulesConfig,
+    file_stamps: &BTreeMap<String, (u64, u64)>,
+    per_file_cache: &mut BTreeMap<String, (u64, u64, CachedStaticFileFacts)>,
+    invalidate_all_files: bool,
+) -> Result<StaticInferReport, std::io::Error> {
+    if invalidate_all_files {
+        per_file_cache.clear();
+    }
     let lua_files = collect_workspace_lua_files(workspace_root);
 
     // Build class member & inheritance catalog for call-site resolution and duck-typing matching
@@ -137,40 +170,68 @@ pub fn run_static_parameter_inference(
 
     let known_class_set: BTreeSet<String> = class_members.keys().cloned().collect();
 
-    // Pass 1: Parse each file ONCE to collect unannotated method targets + duck-typing body usages
-    //         AND lightweight AST call-site type observations!
+    // Pass 1: Reuse cached per-file static inference facts for unchanged Lua files;
+    //         parse ONLY modified Lua files!
     let mut method_targets: BTreeMap<(String, String), MethodSignatureTarget> = BTreeMap::new();
     let mut raw_call_sites: Vec<ObservedCallSite> = Vec::new();
+    let mut active_rels: BTreeSet<String> = BTreeSet::new();
 
     for path in &lua_files {
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
         let rel = path
             .strip_prefix(workspace_root)
             .map(rel_to_posix)
             .unwrap_or_else(|_| path.to_string_lossy().to_string());
-        let is_test_file = is_likely_test_file(&rel);
+        active_rels.insert(rel.clone());
 
-        let tree = LuaParser::parse(&content, ParserConfig::default());
-        let chunk = tree.get_chunk_node();
+        let stamp = file_stamps.get(&rel).copied();
+        let cached_hit = stamp.and_then(|(sz, mt)| {
+            per_file_cache
+                .get(&rel)
+                .filter(|(csz, cmt, _)| *csz == sz && *cmt == mt)
+                .map(|(_, _, f)| f.clone())
+        });
 
-        // Collect method targets (skip test files from defining production class targets if already found)
-        if !is_test_file {
-            collect_method_targets(&content, &chunk, &rel, &known_class_set, &mut method_targets);
+        let facts = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let Ok(content) = fs::read_to_string(path) else {
+                continue;
+            };
+            let is_test_file = is_likely_test_file(&rel);
+            let tree = LuaParser::parse(&content, ParserConfig::default());
+            let chunk = tree.get_chunk_node();
+
+            let mut file_targets = BTreeMap::new();
+            if !is_test_file {
+                collect_method_targets(&content, &chunk, &rel, &known_class_set, &mut file_targets);
+            }
+            let mut file_sites = Vec::new();
+            collect_file_call_sites(
+                &content,
+                &chunk,
+                is_test_file,
+                &known_class_set,
+                &module_to_class,
+                rules_cfg,
+                &mut file_sites,
+            );
+            let extracted = CachedStaticFileFacts {
+                method_targets: file_targets.into_iter().collect(),
+                call_sites: file_sites,
+            };
+            if let Some((sz, mt)) = stamp {
+                per_file_cache.insert(rel.clone(), (sz, mt, extracted.clone()));
+            }
+            extracted
+        };
+
+        for (k, v) in facts.method_targets {
+            method_targets.entry(k).or_insert(v);
         }
-
-        // Collect lightweight variable type bindings & call sites in this file
-        collect_file_call_sites(
-            &content,
-            &chunk,
-            is_test_file,
-            &known_class_set,
-            &module_to_class,
-            rules_cfg,
-            &mut raw_call_sites,
-        );
+        raw_call_sites.extend(facts.call_sites);
     }
+
+    per_file_cache.retain(|k, _| active_rels.contains(k));
 
     if method_targets.is_empty() {
         let empty = render_static_infer_meta(&[]);
@@ -310,12 +371,14 @@ pub fn run_static_parameter_inference(
     })
 }
 
-struct ObservedCallSite {
-    recv_type: String,
-    method_name: String,
-    is_colon_call: bool,
-    arg_types: Vec<Option<String>>,
-    is_test_file: bool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedCallSite {
+    pub recv_type: String,
+    pub method_name: String,
+    pub is_colon_call: bool,
+    pub arg_types: Vec<Option<String>>,
+    pub is_test_file: bool,
 }
 
 fn is_likely_test_file(rel_posix: &str) -> bool {
@@ -614,13 +677,15 @@ fn infer_ast_expr_type(
 }
 
 fn extract_preceding_doc_type(content: &str, start_offset: usize) -> Option<String> {
-    let snippet = extract_preceding_doc_block(content, start_offset)?;
-    let tree = LuaParser::parse(&snippet, ParserConfig::default());
-    for tag in tree.get_chunk_node().descendants::<LuaDocTagType>() {
-        if let Some(ty) = tag.get_type_list().next() {
-            let text = ty.syntax().text().to_string().trim().to_string();
-            if is_useful_inferred_type(&text) {
-                return Some(text);
+    for line in preceding_doc_lines(content, start_offset) {
+        if let Some(rest) = strip_doc_tag(line, "@type") {
+            let ty = rest
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_useful_inferred_type(ty) {
+                return Some(ty.to_string());
             }
         }
     }
@@ -629,43 +694,55 @@ fn extract_preceding_doc_type(content: &str, start_offset: usize) -> Option<Stri
 
 fn collect_preceding_param_types(content: &str, start_offset: usize) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let Some(snippet) = extract_preceding_doc_block(content, start_offset) else {
-        return out;
-    };
-    let tree = LuaParser::parse(&snippet, ParserConfig::default());
-    for tag in tree.get_chunk_node().descendants::<LuaDocTagParam>() {
-        if let Some(name_tok) = tag.get_name_token()
-            && let Some(ty) = tag.get_type()
-        {
-            let ty_text = ty.syntax().text().to_string().trim().to_string();
-            if is_useful_inferred_type(&ty_text) {
-                out.push((name_tok.get_name_text().to_string(), ty_text));
+    for line in preceding_doc_lines(content, start_offset) {
+        if let Some(rest) = strip_doc_tag(line, "@param") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(raw_name), Some(raw_ty)) = (parts.next(), parts.next()) {
+                let name = raw_name.trim_end_matches('?');
+                let ty = raw_ty.trim_end_matches(',');
+                if !name.is_empty() && is_useful_inferred_type(ty) {
+                    out.push((name.to_string(), ty.to_string()));
+                }
             }
         }
     }
     out
 }
 
-fn extract_preceding_doc_block(content: &str, start_offset: usize) -> Option<String> {
-    let prefix = &content[..start_offset.min(content.len())];
-    let mut doc_block = Vec::new();
-    for line in prefix.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("---") || trimmed.starts_with("--") {
-            doc_block.push(trimmed);
+/// Fast, zero-parser scan of comment lines immediately preceding `start_offset`,
+/// bounded to a small lookback window so large files never hit O(N^2) line scans.
+fn preceding_doc_lines<'a>(content: &'a str, start_offset: usize) -> Vec<&'a str> {
+    let end = start_offset.min(content.len());
+    let mut win_start = end.saturating_sub(2048);
+    while win_start < end && !content.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let window = &content[win_start..end];
+    let mut lines = Vec::new();
+    for raw in window.rsplit('\n') {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("--") {
+            lines.push(trimmed);
         } else if trimmed.is_empty() {
-            if !doc_block.is_empty() {
+            if !lines.is_empty() {
                 break;
             }
         } else {
             break;
         }
     }
-    if doc_block.is_empty() {
-        return None;
+    lines.reverse();
+    lines
+}
+
+fn strip_doc_tag<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let body = line.trim_start_matches('-').trim_start();
+    let rest = body.strip_prefix(tag)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
     }
-    doc_block.reverse();
-    Some(format!("{}\nlocal __dummy = nil", doc_block.join("\n")))
 }
 
 fn resolve_matching_target_class(
@@ -761,13 +838,14 @@ fn collect_method_targets(
 
 fn collect_preceding_param_annotations(content: &str, func_start_offset: usize) -> BTreeSet<String> {
     let mut annotated = BTreeSet::new();
-    let Some(snippet) = extract_preceding_doc_block(content, func_start_offset) else {
-        return annotated;
-    };
-    let tree = LuaParser::parse(&snippet, ParserConfig::default());
-    for tag in tree.get_chunk_node().descendants::<LuaDocTagParam>() {
-        if let Some(tok) = tag.get_name_token() {
-            annotated.insert(tok.get_name_text().to_string());
+    for line in preceding_doc_lines(content, func_start_offset) {
+        if let Some(rest) = strip_doc_tag(line, "@param")
+            && let Some(raw_name) = rest.split_whitespace().next()
+        {
+            let name = raw_name.trim_end_matches('?');
+            if !name.is_empty() {
+                annotated.insert(name.to_string());
+            }
         }
     }
     annotated

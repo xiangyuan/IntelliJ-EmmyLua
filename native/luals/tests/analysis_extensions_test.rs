@@ -7,6 +7,7 @@ use emmy_luals::project_detect::{build_recommended_emmyrc, detect_project};
 use emmy_luals::runtime_snapshot::merge_runtime_snapshot_file;
 use emmy_luals::source_index::SourceIndex;
 use emmy_luals::sync_workspace_metadata;
+use emmy_luals::sync_workspace_metadata_with_options;
 use emmy_luals::unity_scan::scan_unity_xlua;
 use emmylua_code_analysis::{DiagnosticCode, VirtualWorkspace};
 
@@ -625,4 +626,555 @@ fn many_duplicate_global_function_mocks_index_fast() {
         "Duplicate global mocks took {:.3}s (expected < 2.0s)",
         elapsed
     );
+}
+
+#[test]
+fn incremental_sync_meta_cache_hits_and_selective_invalidation() {
+    let root = make_temp_dir("incremental_cache");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/Scripts")).unwrap();
+    fs::create_dir_all(root.join("Assets/UI")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("proto")).unwrap();
+
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.25f1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Scripts/HeroApi.cs"),
+        "namespace Game { public class HeroApi { public static int Calc(int x) { return x; } } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Hero.lua"),
+        "local Hero = class('Hero')\nfunction Hero:ctor() self.hp = 100 end\nfunction Hero:Run() return CS.Game.HeroApi.Calc(self.hp) end\nreturn Hero\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("proto/login.proto"),
+        "syntax = \"proto3\";\npackage net;\nmessage LoginReq { int32 uid = 1; }\n",
+    )
+    .unwrap();
+
+    let out_dir = root.join(".emmy").join("generated");
+    let cfg = OopSynthConfig::default();
+
+    // 1. Cold run: zero cache hits
+    let r1 = sync_workspace_metadata(&root, &out_dir, &cfg, false, false).unwrap();
+    assert!(r1.cache_hits.is_empty(), "Cold run should have no cache hits: {:?}", r1.cache_hits);
+    assert!(out_dir.join("oop_meta.d.lua").is_file());
+    assert!(out_dir.join("unity_xlua_scan.d.lua").is_file());
+
+    // 2. Warm no-op run: every subsystem hits cache
+    let r2 = sync_workspace_metadata(&root, &out_dir, &cfg, false, false).unwrap();
+    for expected in ["detection", "oop", "unity", "prefabs", "protos", "configs", "stringRules", "runtimeSnapshot", "staticInfer"] {
+        assert!(
+            r2.cache_hits.iter().any(|h| h == expected),
+            "Expected '{}' in warm cache_hits, got {:?}",
+            expected,
+            r2.cache_hits
+        );
+    }
+    assert!(!r2.source_index_changed);
+
+    // 3. Edit 1 Lua file (without introducing a new CS namespace): Unity/Prefabs/Protos/Configs remain cached!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        root.join("src/Hero.lua"),
+        "local Hero = class('Hero')\nfunction Hero:ctor() self.hp = 200; self.mp = 50 end\nfunction Hero:Run() return CS.Game.HeroApi.Calc(self.hp) end\nreturn Hero\n",
+    )
+    .unwrap();
+    let r3 = sync_workspace_metadata(&root, &out_dir, &cfg, false, false).unwrap();
+    assert!(!r3.cache_hits.iter().any(|h| h == "oop"), "Edited Lua file must invalidate oop");
+    assert!(r3.cache_hits.iter().any(|h| h == "unity"), "Unity must stay cached on Lua-only edit");
+    assert!(r3.cache_hits.iter().any(|h| h == "prefabs"), "Prefabs must stay cached on Lua-only edit");
+    assert!(r3.cache_hits.iter().any(|h| h == "protos"), "Protos must stay cached on Lua-only edit");
+    let oop_content = fs::read_to_string(out_dir.join("oop_meta.d.lua")).unwrap();
+    assert!(oop_content.contains("---@field mp integer"));
+
+    // 4. Delete a generated stub file manually -> cache self-heals automatically
+    fs::remove_file(out_dir.join("unity_xlua_scan.d.lua")).unwrap();
+    let r4 = sync_workspace_metadata(&root, &out_dir, &cfg, false, false).unwrap();
+    assert!(!r4.cache_hits.iter().any(|h| h == "unity"), "Missing output stub must invalidate unity cache");
+    assert!(out_dir.join("unity_xlua_scan.d.lua").is_file());
+
+    // 5. Force rebuild (`use_cache = false`)
+    let r5 = sync_workspace_metadata_with_options(&root, &out_dir, &cfg, false, false, false).unwrap();
+    assert!(r5.cache_hits.is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cs_xml_docs_hybridclr_puerts_unity6000_and_source_index_owners() {
+    let root = make_temp_dir("cs_xml_docs_u6000");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/Scripts")).unwrap();
+    fs::create_dir_all(root.join("HybridCLRData/HotUpdateDlls/StandaloneWindows64")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.25f1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Scripts/CombatUtil.cs"),
+        r#"namespace MyGame.Battle
+{
+    /// <summary>
+    /// 战斗核心数值工具类，参考 <see cref="MyGame.Battle.DamageInfo"/>。
+    /// </summary>
+    [XLua.LuaCallCSharp]
+    [Puerts.Typing]
+    public class CombatUtil
+    {
+        /// <summary>全局暴击倍率</summary>
+        public static float CritMultiplier = 1.5f;
+
+        /// <summary>
+        /// 计算最终暴击伤害值
+        /// </summary>
+        /// <param name="baseDmg">基础攻击伤害</param>
+        /// <param name="isCrit">是否触发暴击</param>
+        /// <returns>最终结算伤害</returns>
+        [Hotfix]
+        public static float CalcDamage(float baseDmg, bool isCrit)
+        {
+            return isCrit ? baseDmg * CritMultiplier : baseDmg;
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Player.lua"),
+        r#"local Player = class("Player")
+function Player:ctor()
+    self.hp = 100
+    self.atk = 25
+end
+function Player:Strike()
+    return CS.MyGame.Battle.CombatUtil.CalcDamage(self.atk, true)
+end
+return Player
+"#,
+    )
+    .unwrap();
+
+    let out_dir = root.join(".emmy").join("generated");
+    let report = sync_workspace_metadata(&root, &out_dir, &OopSynthConfig::default(), false, false)
+        .unwrap();
+    assert_eq!(report.detection.unity_version.as_deref(), Some("6000.0.25f1"));
+
+    let unity_stub = fs::read_to_string(out_dir.join("unity_xlua_scan.d.lua")).unwrap();
+    assert!(
+        unity_stub.contains("--- 战斗核心数值工具类，参考 `MyGame.Battle.DamageInfo`。"),
+        "Missing C# class XML summary in stub:\n{}",
+        unity_stub
+    );
+    assert!(
+        unity_stub.contains("---@field CritMultiplier number 全局暴击倍率"),
+        "Missing C# field XML summary in stub:\n{}",
+        unity_stub
+    );
+    assert!(
+        unity_stub.contains("--- 计算最终暴击伤害值"),
+        "Missing C# method XML summary in stub:\n{}",
+        unity_stub
+    );
+    assert!(
+        unity_stub.contains("---@param baseDmg number 基础攻击伤害"),
+        "Missing C# @param XML doc in stub:\n{}",
+        unity_stub
+    );
+    assert!(
+        unity_stub.contains("---@return number 最终结算伤害"),
+        "Missing C# @return XML doc in stub:\n{}",
+        unity_stub
+    );
+
+    let idx: SourceIndex =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("source_index.json")).unwrap())
+            .unwrap();
+    let strike_locs = idx.member_index.get("Strike").expect("Strike indexed");
+    assert_eq!(strike_locs[0].owner.as_deref(), Some("Player"));
+    let player_members = idx.class_members.get("Player").expect("Player class_members");
+    assert!(player_members.iter().any(|m| m == "hp"));
+    assert!(player_members.iter().any(|m| m == "Strike"));
+    let cs_members = idx
+        .class_members
+        .get("CS.MyGame.Battle.CombatUtil")
+        .expect("CS class_members");
+    assert!(cs_members.iter().any(|m| m == "CalcDamage"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auto_discovers_high_frequency_string_key_and_event_rules() {
+    let root = make_temp_dir("auto_rules_detect");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/App.lua"),
+        r#"local util = require("Util")
+print("boot")
+print("ready")
+local d1 = UIMgr:Open("MainDialog")
+local d2 = UIMgr:Open("ShopDialog")
+local d3 = UIMgr:Open("BagDialog")
+local s1 = ServiceMgr.Get("Inventory")
+local s2 = ServiceMgr.Get("Match")
+EventBus.Emit("ON_LOGIN", 1)
+EventBus.Emit("ON_LOGOUT", 2)
+"#,
+    )
+    .unwrap();
+
+    let det = detect_project(&root);
+    let ui_rule = det
+        .suggested_string_rules
+        .iter()
+        .find(|r| r.call == "UIMgr:Open")
+        .expect("UIMgr:Open suggested");
+    assert_eq!(ui_rule.hit_count, 3);
+    assert!(ui_rule.sample_keys.iter().any(|k| k == "MainDialog"));
+
+    let svc_rule = det
+        .suggested_string_rules
+        .iter()
+        .find(|r| r.call == "ServiceMgr.Get")
+        .expect("ServiceMgr.Get suggested");
+    assert_eq!(svc_rule.hit_count, 2);
+    assert!(svc_rule.target_templates.iter().any(|t| t == "{Key}Service"));
+
+    assert!(
+        det.suggested_event_calls.iter().any(|e| e == "EventBus.Emit"),
+        "EventBus.Emit should be detected as event call: {:?}",
+        det.suggested_event_calls
+    );
+    assert!(
+        !det.suggested_string_rules
+            .iter()
+            .any(|r| r.call == "print" || r.call == "require"),
+        "Builtins must not be suggested as string rules"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lsp_end_to_end_call_hierarchy_implementation_rename_and_cs_hover() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    let root = make_temp_dir("lsp_e2e_features");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/Scripts")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.25f1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Scripts/CombatUtil.cs"),
+        r#"namespace MyGame
+{
+    [XLua.LuaCallCSharp]
+    public class CombatUtil
+    {
+        /// <summary>计算暴击伤害</summary>
+        public static float CalcDamage(float baseDmg) { return baseDmg * 2.0f; }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let animal_path = root.join("src/Animal.lua");
+    let animal_src = r#"---@class Animal
+---@field Speak fun(self: Animal): string
+local Animal = {}
+
+function Animal:Speak()
+    return "..."
+end
+
+return Animal
+"#;
+    fs::write(&animal_path, animal_src).unwrap();
+
+    let dog_path = root.join("src/Dog.lua");
+    let dog_src = r#"local Animal = require("Animal")
+
+---@class Dog : Animal
+local Dog = setmetatable({}, { __index = Animal })
+
+function Dog:Speak()
+    return "woof"
+end
+
+function Dog:Greet()
+    local s = self:Speak()
+    local dmg = CS.MyGame.CombatUtil.CalcDamage(10)
+    return s, dmg
+end
+
+return Dog
+"#;
+    fs::write(&dog_path, dog_src).unwrap();
+
+    let main_path = root.join("src/Main.lua");
+    let main_src = r#"local Dog = require("Dog")
+
+local function RunScene()
+    return Dog:Greet()
+end
+
+RunScene()
+"#;
+    fs::write(&main_path, main_src).unwrap();
+
+    let out_dir = root.join(".emmy").join("generated");
+    sync_workspace_metadata(&root, &out_dir, &OopSynthConfig::default(), false, true).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_emmy_luals");
+    let mut child = Command::new(bin)
+        .args(["--editor", "intellij", "--log-level", "error"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn emmy_luals");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let send_msg = |stdin: &mut std::process::ChildStdin, val: serde_json::Value| {
+        let body = serde_json::to_string(&val).unwrap();
+        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        stdin.write_all(frame.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+
+    let read_response_for_id = |reader: &mut BufReader<std::process::ChildStdout>,
+                                stdin: &mut std::process::ChildStdin,
+                                target_id: i64|
+     -> serde_json::Value {
+        loop {
+            let mut content_len: usize = 0;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "Unexpected EOF waiting for LSP response {}", target_id);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(len_str) = trimmed.strip_prefix("Content-Length:") {
+                    content_len = len_str.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let msg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            // Answer server-to-client requests (`workspace/configuration`, `client/registerCapability`, etc.)
+            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                if let Some(req_id) = msg.get("id") {
+                    let result = if method == "workspace/configuration" {
+                        let count = msg["params"]["items"].as_array().map(|a| a.len()).unwrap_or(1);
+                        serde_json::Value::Array(vec![serde_json::Value::Null; count])
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    send_msg(
+                        stdin,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        }),
+                    );
+                }
+                continue;
+            }
+            if msg.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
+                return msg;
+            }
+        }
+    };
+
+    let to_uri = |p: &PathBuf| -> String {
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        let posix = canon.to_string_lossy().replace('\\', "/");
+        if posix.starts_with('/') {
+            format!("file://{}", posix)
+        } else {
+            format!("file:///{}", posix)
+        }
+    };
+
+    let root_uri = to_uri(&root);
+    let animal_uri = to_uri(&animal_path);
+    let dog_uri = to_uri(&dog_path);
+    let main_uri = to_uri(&main_path);
+
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": null,
+                "rootUri": root_uri,
+                "workspaceFolders": [{ "uri": root_uri, "name": "test" }],
+                "capabilities": {
+                    "workspace": {
+                        "configuration": false
+                    }
+                }
+            }
+        }),
+    );
+    let init_resp = read_response_for_id(&mut reader, &mut stdin, 1);
+    let caps = &init_resp["result"]["capabilities"];
+    assert!(caps["callHierarchyProvider"].is_boolean() || caps["callHierarchyProvider"].is_object());
+    assert!(caps["implementationProvider"].is_boolean() || caps["implementationProvider"].is_object());
+    assert!(caps["renameProvider"].is_boolean() || caps["renameProvider"].is_object());
+
+    send_msg(&mut stdin, serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+    for (uri, txt) in [(&animal_uri, animal_src), (&dog_uri, dog_src), (&main_uri, main_src)] {
+        send_msg(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": { "uri": uri, "languageId": "lua", "version": 1, "text": txt }
+                }
+            }),
+        );
+    }
+
+    // 1. Hover over `CS.MyGame.CombatUtil.CalcDamage` (retry briefly while initial library load completes)
+    //    Verifies C# XML doc comment `计算暴击伤害` flows end-to-end into live LSP hover!
+    let mut hover_text = String::new();
+    let mut last_hover_resp = serde_json::Value::Null;
+    for attempt in 0..10 {
+        let req_id = 20 + attempt;
+        send_msg(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": dog_uri },
+                    "position": { "line": 11, "character": 40 }
+                }
+            }),
+        );
+        last_hover_resp = read_response_for_id(&mut reader, &mut stdin, req_id);
+        hover_text = last_hover_resp["result"]["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if hover_text.contains("计算暴击伤害") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(
+        hover_text.contains("计算暴击伤害"),
+        "Expected C# XML doc in LSP hover, got: {:?}",
+        last_hover_resp
+    );
+
+    // 2. Call Hierarchy on `Dog:Greet` -> incoming call from `Main.lua` (`RunScene`)!
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/prepareCallHierarchy",
+            "params": {
+                "textDocument": { "uri": dog_uri },
+                "position": { "line": 9, "character": 14 }
+            }
+        }),
+    );
+    let prep_ch = read_response_for_id(&mut reader, &mut stdin, 3);
+    let items = prep_ch["result"].as_array().expect("call hierarchy items");
+    assert!(!items.is_empty(), "Expected prepareCallHierarchy item for Dog:Greet");
+
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "callHierarchy/incomingCalls",
+            "params": { "item": items[0] }
+        }),
+    );
+    let incoming = read_response_for_id(&mut reader, &mut stdin, 4);
+    let incoming_str = incoming.to_string();
+    assert!(
+        incoming_str.contains("Main.lua") || incoming_str.contains("RunScene"),
+        "Expected incoming call from Main.lua/RunScene, got: {}",
+        incoming_str
+    );
+
+    // 3. Go To Implementation on `---@field Speak` -> resolves concrete `function Animal:Speak()` (line 4)!
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/implementation",
+            "params": {
+                "textDocument": { "uri": animal_uri },
+                "position": { "line": 1, "character": 12 }
+            }
+        }),
+    );
+    let impl_resp = read_response_for_id(&mut reader, &mut stdin, 5);
+    let impl_arr = impl_resp["result"].as_array().expect("implementation array");
+    assert!(
+        impl_arr.iter().any(|loc| loc["range"]["start"]["line"] == 4),
+        "Expected Go To Implementation on @field Speak to include line 4 function impl, got: {}",
+        impl_resp
+    );
+
+    // 4. Cross-file Rename (`Shift+F6`) of `Dog:Greet` -> `Dog:SayHello` edits BOTH Dog.lua and Main.lua!
+    send_msg(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": dog_uri },
+                "position": { "line": 9, "character": 14 },
+                "newName": "SayHello"
+            }
+        }),
+    );
+    let rename_resp = read_response_for_id(&mut reader, &mut stdin, 6);
+    let rename_str = rename_resp.to_string();
+    assert!(
+        rename_str.contains("Dog.lua") && rename_str.contains("Main.lua") && rename_str.contains("SayHello"),
+        "Expected cross-file rename workspace edit across Dog.lua and Main.lua, got: {}",
+        rename_str
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
 }

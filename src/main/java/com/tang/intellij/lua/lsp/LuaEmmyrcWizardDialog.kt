@@ -1,6 +1,8 @@
 package com.tang.intellij.lua.lsp
 
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
@@ -40,6 +42,17 @@ class LuaEmmyrcWizardDialog(
     private val autoRequireCheck = JBCheckBox("Enable Auto-Require completion")
     private val inlayHintsCheck = JBCheckBox("Enable Inlay Type & Parameter Hints")
     private val diagnosticsCheck = JBCheckBox("Enable Rust Static Diagnostics")
+    private val writeRulesJsonCheck = JBCheckBox("Generate / update .emmy/rules.json from detected framework calls")
+    private val suggestedRuleCheckboxes: List<Pair<SuggestedStringRuleSnapshot, JBCheckBox>> =
+        detection.suggestedStringRules.map { rule ->
+            val sampleText = if (rule.sampleKeys.isNotEmpty()) {
+                " e.g. \"${rule.sampleKeys.take(3).joinToString("\", \"")}\""
+            } else {
+                ""
+            }
+            val tplText = rule.targetTemplates.take(3).joinToString(" | ")
+            rule to JBCheckBox("${rule.call}(\"{Key}\") -> $tplText  [${rule.hitCount}x$sampleText]", true)
+        }
     private val previewArea = JBTextArea().apply {
         isEditable = false
         font = Font(Font.MONOSPACED, Font.PLAIN, 12)
@@ -64,6 +77,8 @@ class LuaEmmyrcWizardDialog(
         autoRequireCheck.isSelected = LuaLspSettings.instance.enableAutoRequire
         inlayHintsCheck.isSelected = LuaLspSettings.instance.enableInlayHints
         diagnosticsCheck.isSelected = LuaLspSettings.instance.enableDiagnostics
+        writeRulesJsonCheck.isSelected = !detection.hasRulesJson &&
+            (detection.suggestedStringRules.isNotEmpty() || detection.suggestedEventCalls.isNotEmpty())
 
         init()
         wirePreviewListeners()
@@ -94,7 +109,7 @@ class LuaEmmyrcWizardDialog(
             preferredSize = Dimension(640, 260)
         }
 
-        return FormBuilder.createFormBuilder()
+        val builder = FormBuilder.createFormBuilder()
             .addComponent(JBLabel(summaryText))
             .addSeparator(6)
             .addLabeledComponent("Lua Runtime Version:", luaVersionCombo)
@@ -106,6 +121,21 @@ class LuaEmmyrcWizardDialog(
             .addComponent(autoRequireCheck)
             .addComponent(inlayHintsCheck)
             .addComponent(diagnosticsCheck)
+
+        if (suggestedRuleCheckboxes.isNotEmpty() || detection.suggestedEventCalls.isNotEmpty()) {
+            builder.addSeparator(6)
+            builder.addComponent(writeRulesJsonCheck)
+            for ((_, cb) in suggestedRuleCheckboxes.take(6)) {
+                builder.addComponent(cb)
+            }
+            if (detection.suggestedEventCalls.isNotEmpty()) {
+                builder.addComponent(
+                    JBLabel("Detected Event calls: ${detection.suggestedEventCalls.take(6).joinToString(", ")}")
+                )
+            }
+        }
+
+        return builder
             .addComponent(refreshBtn)
             .addLabeledComponent("Generated .emmyrc.json Preview:", previewScroll, 4, true)
             .panel
@@ -218,6 +248,10 @@ class LuaEmmyrcWizardDialog(
             Files.write(target, buildEmmyrcJson().toByteArray(StandardCharsets.UTF_8))
             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target)?.refresh(false, false)
 
+            if (writeRulesJsonCheck.isSelected) {
+                writeOrMergeRulesJson(basePath)
+            }
+
             LuaWorkspaceSyncService.getInstance(project).syncMetadataAsync(
                 writeEmmyrcIfMissing = false,
                 forceUnity = unityModeCheck.isSelected,
@@ -228,6 +262,72 @@ class LuaEmmyrcWizardDialog(
             }
         }
         super.doOKAction()
+    }
+
+    private fun writeOrMergeRulesJson(basePath: String) {
+        val selectedRules = suggestedRuleCheckboxes
+            .filter { (_, cb) -> cb.isSelected }
+            .map { (rule, _) -> rule }
+        val eventCalls = detection.suggestedEventCalls
+        if (selectedRules.isEmpty() && eventCalls.isEmpty()) return
+
+        val emmyDir = Paths.get(basePath, ".emmy")
+        Files.createDirectories(emmyDir)
+        val rulesPath = emmyDir.resolve("rules.json")
+
+        val root = if (Files.isRegularFile(rulesPath)) {
+            try {
+                gson.fromJson(Files.readString(rulesPath, StandardCharsets.UTF_8), JsonObject::class.java)
+                    ?: JsonObject()
+            } catch (_: Throwable) {
+                JsonObject()
+            }
+        } else {
+            JsonObject()
+        }
+
+        val rulesArr = root.getAsJsonArray("stringKeyRules") ?: JsonArray().also {
+            root.add("stringKeyRules", it)
+        }
+        val existingCalls = HashSet<String>()
+        for (el in rulesArr) {
+            if (el.isJsonObject) {
+                el.asJsonObject.get("call")?.asString?.let(existingCalls::add)
+            }
+        }
+        for (rule in selectedRules) {
+            if (rule.call.isBlank() || rule.call in existingCalls) continue
+            val obj = JsonObject()
+            obj.addProperty("call", rule.call)
+            val tpls = JsonArray()
+            for (tpl in rule.targetTemplates) tpls.add(tpl)
+            obj.add("targetTemplates", tpls)
+            obj.addProperty("argIndex", 0)
+            rulesArr.add(obj)
+            existingCalls.add(rule.call)
+        }
+
+        if (eventCalls.isNotEmpty()) {
+            val eventObj = root.getAsJsonObject("eventRules") ?: JsonObject().also {
+                root.add("eventRules", it)
+            }
+            val callsArr = eventObj.getAsJsonArray("calls") ?: JsonArray().also {
+                eventObj.add("calls", it)
+            }
+            val existingEvents = HashSet<String>()
+            for (el in callsArr) {
+                if (el.isJsonPrimitive) existingEvents.add(el.asString)
+            }
+            for (ev in eventCalls) {
+                if (ev.isNotBlank() && ev !in existingEvents) {
+                    callsArr.add(ev)
+                    existingEvents.add(ev)
+                }
+            }
+        }
+
+        Files.writeString(rulesPath, gson.toJson(root) + "\n", StandardCharsets.UTF_8)
+        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(rulesPath)?.refresh(false, false)
     }
 
     private fun parseCsv(raw: String): List<String> {

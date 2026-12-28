@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use emmy_luals::oop_synth::OopSynthConfig;
 use emmy_luals::project_detect::{build_recommended_emmyrc, detect_project};
 use emmy_luals::runtime_snapshot::merge_runtime_snapshot_file;
-use emmy_luals::sync_workspace_metadata;
+use emmy_luals::sync_workspace_metadata_with_options;
 use emmy_luals::unity_scan::scan_unity_xlua;
 use emmylua_ls::CmdArgs;
 
@@ -48,6 +48,9 @@ enum Command {
         /// Write recommended .emmyrc.json if neither .emmyrc.json nor .luarc.json exists
         #[arg(long)]
         write_emmyrc: bool,
+        /// Ignore incremental cache and force a full workspace metadata rebuild
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Run standalone offline Unity/xLua .NET DLL + C# + *Wrap.cs scanner
     UnityScan {
@@ -119,6 +122,9 @@ fn run_extension_command(cli: Cli) -> Result<(), Box<dyn Error + Sync + Send>> {
                     "proto_sproto_scan",
                     "config_table_schema",
                     "runtime_snapshot",
+                    "incremental_meta_cache",
+                    "cs_xml_hover_docs",
+                    "string_rule_auto_discovery",
                     "cross_lang_source_index"
                 ]
             });
@@ -145,6 +151,7 @@ fn run_extension_command(cli: Cli) -> Result<(), Box<dyn Error + Sync + Send>> {
             oop_factories,
             unity,
             write_emmyrc,
+            no_cache,
         } => {
             let out_dir = out.unwrap_or_else(|| workspace.join(".emmy").join("generated"));
             let mut oop_cfg = OopSynthConfig::default();
@@ -159,8 +166,14 @@ fn run_extension_command(cli: Cli) -> Result<(), Box<dyn Error + Sync + Send>> {
                     oop_cfg.factory_names = parsed;
                 }
             }
-            let report =
-                sync_workspace_metadata(&workspace, &out_dir, &oop_cfg, unity, write_emmyrc)?;
+            let report = sync_workspace_metadata_with_options(
+                &workspace,
+                &out_dir,
+                &oop_cfg,
+                unity,
+                write_emmyrc,
+                !no_cache,
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::UnityScan { workspace, out } => {

@@ -23,6 +23,13 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class SuggestedStringRuleSnapshot(
+    val call: String = "",
+    val targetTemplates: List<String> = emptyList(),
+    val sampleKeys: List<String> = emptyList(),
+    val hitCount: Int = 0
+)
+
 data class WorkspaceDetectionSnapshot(
     val workspaceRoot: String = "",
     val isUnityProject: Boolean = false,
@@ -38,8 +45,11 @@ data class WorkspaceDetectionSnapshot(
     val requirePatterns: List<String> = emptyList(),
     val requireLikeFunctions: List<String> = emptyList(),
     val detectedOopFactories: List<String> = emptyList(),
+    val suggestedStringRules: List<SuggestedStringRuleSnapshot> = emptyList(),
+    val suggestedEventCalls: List<String> = emptyList(),
     val hasEmmyrc: Boolean = false,
     val hasLuarc: Boolean = false,
+    val hasRulesJson: Boolean = false,
     val hasUnityEditorApiStubs: Boolean = false,
     val hasGeneratedMeta: Boolean = false
 )
@@ -278,6 +288,9 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
 
             val sourceIndexChanged = rootJson.get("sourceIndexChanged")?.asBoolean ?: false
             val emmyrcWritten = rootJson.get("emmyrcWritten")?.asBoolean ?: false
+            val elapsedMs = rootJson.get("elapsedMs")?.asLong ?: -1L
+            val cacheHitsArr = rootJson.getAsJsonArray("cacheHits")
+            val cacheHitsCount = cacheHitsArr?.size() ?: 0
 
             val anyChanged = oopChanged || unityChanged || staticChanged || stringChanged ||
                 protoChanged || configChanged || prefabChanged || snapChanged ||
@@ -324,6 +337,10 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                 if (configCount > 0) append(", $configCount config table(s)")
                 if (prefabNodes > 0) append(", $prefabNodes prefab UI node(s)")
                 if (emmyrcWritten) append(", created .emmyrc.json")
+                if (elapsedMs >= 0) {
+                    append(" in ${elapsedMs}ms")
+                    if (cacheHitsCount > 0) append(" (${cacheHitsCount} cached)")
+                }
                 append(if (anyChanged) " (updated)." else " (up to date).")
             }
 
