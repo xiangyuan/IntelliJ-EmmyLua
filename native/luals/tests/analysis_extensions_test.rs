@@ -1665,3 +1665,169 @@ return a, b, c, d, e
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_helper_self_inference_import_auto_require_and_prefab_variant_overrides() {
+    let root = make_temp_dir("pro_ide_upgrades");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/UI")).unwrap();
+    fs::create_dir_all(root.join("Product/Lua/Game")).unwrap();
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 2022.3.42f1\n",
+    )
+    .unwrap();
+
+    // 1. Base Prefab + Prefab Variant (`!u!1001`) overriding `UILuaPath` and `outletInfos`!
+    fs::write(
+        root.join("Assets/UI/BasePopup.prefab"),
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  m_Name: BasePopup
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  outletInfos:
+  - Name: CloseBtn
+    ComponentType: UnityEngine.UI.Button
+--- !u!114 &103
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  UILuaPath: Game.BasePopup
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/UI/BasePopup.prefab.meta"),
+        "fileFormatVersion: 2\nguid: aaaa1111bbbb2222cccc3333dddd4444\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/UI/SpecialPopupVariant.prefab"),
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &500
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 103, guid: aaaa1111bbbb2222cccc3333dddd4444, type: 3}
+      propertyPath: UILuaPath
+      value: Game.SpecialPopup
+    - target: {fileID: 102, guid: aaaa1111bbbb2222cccc3333dddd4444, type: 3}
+      propertyPath: outletInfos.Array.data[1].Name
+      value: SpecialSlider
+    - target: {fileID: 102, guid: aaaa1111bbbb2222cccc3333dddd4444, type: 3}
+      propertyPath: outletInfos.Array.data[1].ComponentType
+      value: UnityEngine.UI.Slider
+  m_SourcePrefab: {fileID: 100100000, guid: aaaa1111bbbb2222cccc3333dddd4444, type: 3}
+"#,
+    )
+    .unwrap();
+
+    // 2. Lua files heavily using `import(...)` + `local function _Helper(self)` private helpers!
+    let view_src = r#"
+local SpecialPopup = Class("SpecialPopup")
+
+---@return integer
+function SpecialPopup:GetSessionId()
+    return 42
+end
+
+function SpecialPopup:Show()
+    VAR_BTN = self.CloseBtn.interactable
+    VAR_SLIDER = self.SpecialSlider.value
+end
+
+return SpecialPopup
+"#;
+    let updater_src = r#"
+local A = import("Game.ModA")
+local B = import("Game.ModB")
+local C = import("Game.ModC")
+local D = import("Game.ModD")
+local E = import("Game.ModE")
+local F = import("Game.ModF")
+
+---@class UpdaterService
+local UpdaterService = Class("UpdaterService")
+
+function UpdaterService:__init(view)
+    ---@type SpecialPopup
+    self.startView = view
+    self.retryCount = 3
+end
+
+-- Unannotated `local function _Helper(self)` must auto-infer `self: UpdaterService`!
+local function _GetStartupSessionId(self)
+    HELPER_RETRY = self.retryCount
+    HELPER_VIEW = self.startView
+    HELPER_DIRECT = self.startView:GetSessionId()
+    return self.startView:GetSessionId()
+end
+
+function UpdaterService:Run()
+    HELPER_SID = _GetStartupSessionId(self)
+end
+
+return UpdaterService
+"#;
+
+    let lua_root = root.join("Product/Lua");
+    fs::write(lua_root.join("Game/SpecialPopup.lua"), view_src).unwrap();
+    fs::write(lua_root.join("Game/UpdaterService.lua"), updater_src).unwrap();
+
+    let out_dir = lua_root.join(".emmy").join("generated");
+    let sync = sync_workspace_metadata(&lua_root, &out_dir, &OopSynthConfig::default(), false, true)
+        .unwrap();
+
+    // 1. `preferredAutoRequireFunction` detected `import` (6 calls vs 0 `require`)!
+    assert_eq!(sync.detection.preferred_auto_require_function, "import");
+    let emmyrc_text = fs::read_to_string(lua_root.join(".emmyrc.json")).unwrap();
+    assert!(emmyrc_text.contains("\"autoRequireFunction\": \"import\""));
+
+    // 2. `source_index.json` has `classPrefabs` gutter links for BOTH `BasePopup` and `SpecialPopup`!
+    let idx: SourceIndex =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("source_index.json")).unwrap())
+            .unwrap();
+    let sp_links = idx
+        .class_prefabs
+        .get("SpecialPopup")
+        .expect("SpecialPopup prefab gutter link");
+    assert!(sp_links.iter().any(|l| l.prefab_name == "SpecialPopupVariant" && l.outlet_count >= 2));
+
+    // 3. Real `VirtualWorkspace` verifies:
+    //    - Prefab Variant inherited `CloseBtn` (Button) + added `SpecialSlider` (Slider)!
+    //    - `local function _GetStartupSessionId(self)` inferred `self: UpdaterService`, so
+    //      `HELPER_RETRY` is `integer` and `HELPER_SID` is `integer`!
+    let unity_stub = fs::read_to_string(out_dir.join("unity_xlua_scan.d.lua")).unwrap();
+    let oop_stub = fs::read_to_string(out_dir.join("oop_meta.d.lua")).unwrap();
+    let prefab_stub = fs::read_to_string(out_dir.join("prefab_ui_meta.d.lua")).unwrap();
+
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def_files(vec![
+        ("unity_xlua_scan.d.lua", &unity_stub),
+        ("oop_meta.d.lua", &oop_stub),
+        ("prefab_ui_meta.d.lua", &prefab_stub),
+        ("SpecialPopup.lua", view_src),
+        ("UpdaterService.lua", updater_src),
+    ]);
+
+    for (expr, expected) in [
+        ("VAR_BTN", "boolean"),
+        ("VAR_SLIDER", "number"),
+        ("HELPER_RETRY", "3"),
+        ("HELPER_VIEW", "SpecialPopup"),
+        ("HELPER_DIRECT", "integer"),
+        ("HELPER_SID", "integer"),
+    ] {
+        let ty = ws.expr_ty(expr);
+        assert_eq!(ws.humanize_type(ty), expected, "unexpected type for {}", expr);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

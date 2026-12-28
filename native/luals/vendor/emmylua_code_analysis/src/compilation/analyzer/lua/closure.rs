@@ -5,7 +5,8 @@ use emmylua_parser::{
 };
 
 use crate::{
-    DbIndex, InferFailReason, LuaInferCache, LuaType, SignatureReturnStatus, TypeOps, VariadicType,
+    DbIndex, InferFailReason, LuaDocParamInfo, LuaInferCache, LuaType, SignatureReturnStatus,
+    TypeOps, VariadicType,
     compilation::analyzer::unresolve::{
         UnResolveCallClosureParams, UnResolveClosureReturn, UnResolveParentAst,
         UnResolveParentClosureParams, UnResolveReturn,
@@ -20,8 +21,105 @@ pub fn analyze_closure(analyzer: &mut LuaAnalyzer, closure: LuaClosureExpr) -> O
     let signature_id = LuaSignatureId::from_closure(analyzer.file_id, &closure);
 
     analyze_colon_define(analyzer, &signature_id, &closure);
+    analyze_local_helper_self_param(analyzer, &signature_id, &closure);
     analyze_lambda_params(analyzer, &signature_id, &closure);
     analyze_return(analyzer, &signature_id, &closure);
+    Some(())
+}
+
+/// Infers `self: <PrimaryFileClass>` for file-local private helper functions of the form
+/// `local function _Helper(self, ...)` when:
+/// 1. The first parameter is literally named `"self"` and has no explicit `@param self`;
+/// 2. The enclosing file defines a single primary class (either via `---@class Foo` or via
+///    colon methods `function Foo:Bar()` when zero-annotation OOP synthesis provided `Foo`).
+fn analyze_local_helper_self_param(
+    analyzer: &mut LuaAnalyzer,
+    signature_id: &LuaSignatureId,
+    closure: &LuaClosureExpr,
+) -> Option<()> {
+    // Only apply to `local function foo(self, ...)` statements
+    let _local_func = closure.get_parent::<emmylua_parser::LuaLocalFuncStat>()?;
+
+    {
+        let sig = analyzer.db.get_signature_index().get(signature_id)?;
+        if sig.is_colon_define {
+            return None;
+        }
+        if sig.params.first().map(String::as_str) != Some("self") {
+            return None;
+        }
+        if sig.param_docs.contains_key(&0) {
+            return None;
+        }
+    }
+
+    // 1. Primary path: file declares exactly one `---@class`
+    let mut primary_class_id = {
+        let mut class_ids = Vec::new();
+        for d in analyzer.db.get_type_index().get_file_type_decls(analyzer.file_id) {
+            if d.is_class() {
+                let id = d.get_id();
+                if !class_ids.contains(&id) {
+                    class_ids.push(id);
+                }
+            }
+        }
+        if class_ids.len() == 1 {
+            Some(class_ids.remove(0))
+        } else {
+            None
+        }
+    };
+
+    // 2. Zero-annotation OOP fallback: file has colon methods `function Foo:Bar()` all on a single class `Foo`
+    if primary_class_id.is_none() {
+        let root = closure.syntax().ancestors().last()?;
+        let mut owner_names: Vec<String> = Vec::new();
+        for func_stat in emmylua_parser::LuaChunk::cast(root)?.descendants::<LuaFuncStat>() {
+            if let Some(LuaVarExpr::IndexExpr(idx)) = func_stat.get_func_name()
+                && idx.get_index_token().map(|t| t.is_colon()).unwrap_or(false)
+                && let Some(emmylua_parser::LuaExpr::NameExpr(name_expr)) = idx.get_prefix_expr()
+                && let Some(owner) = name_expr.get_name_text()
+            {
+                if !owner_names.iter().any(|n| n == &owner) {
+                    owner_names.push(owner);
+                }
+                if owner_names.len() > 1 {
+                    break;
+                }
+            }
+        }
+        if owner_names.len() == 1 {
+            let candidate = &owner_names[0];
+            if let Some(decl) = analyzer
+                .db
+                .get_type_index()
+                .find_type_decl(analyzer.file_id, candidate, None)
+                && decl.is_class()
+            {
+                primary_class_id = Some(decl.get_id());
+            }
+        }
+    }
+
+    let class_id = primary_class_id?;
+    let sig = analyzer
+        .db
+        .get_signature_index_mut()
+        .get_mut(signature_id)?;
+    if !sig.param_docs.contains_key(&0) {
+        sig.param_docs.insert(
+            0,
+            LuaDocParamInfo {
+                name: "self".to_string(),
+                type_ref: LuaType::Ref(class_id),
+                description: None,
+                nullable: false,
+                attributes: None,
+            },
+        );
+    }
+
     Some(())
 }
 

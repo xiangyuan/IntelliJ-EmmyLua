@@ -1,7 +1,8 @@
 use std::ops::Deref;
 
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaLocalStat, LuaTableExpr,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaLocalStat,
+    LuaTableExpr,
 };
 
 use crate::{
@@ -67,6 +68,21 @@ pub fn try_resolve_member(
                 LuaMemberOwner::Type(def_id)
             }
             LuaType::Instance(instance) => LuaMemberOwner::Element(instance.get_range().clone()),
+            LuaType::Ref(ref_id)
+                if prefix_expr
+                    .get_parent::<LuaIndexExpr>()
+                    .and_then(|idx| idx.get_parent::<LuaFuncStat>())
+                    .is_some() =>
+            {
+                let type_decl = db
+                    .get_type_index()
+                    .get_type_decl(&ref_id)
+                    .ok_or(InferFailReason::None)?;
+                if type_decl.is_exact() {
+                    return Ok(());
+                }
+                LuaMemberOwner::Type(ref_id)
+            }
             // is ref need extend field?
             _ => {
                 return Ok(());

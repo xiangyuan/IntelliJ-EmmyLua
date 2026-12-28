@@ -12,6 +12,7 @@ import org.eclipse.lsp4j.DefinitionParams
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
+import org.eclipse.lsp4j.TypeDefinitionParams
 import java.net.URI
 import java.nio.file.Paths
 
@@ -93,6 +94,59 @@ class EmmyLuaLspBridgeImpl : LuaLspLifecycleBridge {
                 }
             } catch (t: Throwable) {
                 log.debug("LSP definition request failed for ${file.path}:$zeroBasedLine:$zeroBasedCharacter", t)
+            }
+        }
+        return results
+    }
+
+    override fun resolveTypeDefinitionViaLsp(
+        project: Project,
+        file: VirtualFile,
+        zeroBasedLine: Int,
+        zeroBasedCharacter: Int
+    ): List<LspTargetLocation> {
+        if (project.isDisposed) return emptyList()
+        val clients = LspClientManager.getInstance(project)
+            .getClients(EmmyLuaLspIntegrationProvider::class.java)
+            .filter { it.state == LspServerState.Running }
+        if (clients.isEmpty()) return emptyList()
+
+        val results = mutableListOf<LspTargetLocation>()
+        for (client in clients) {
+            try {
+                val docId = client.getDocumentIdentifier(file)
+                val params = TypeDefinitionParams(docId, Position(zeroBasedLine, zeroBasedCharacter))
+                val response = client.sendRequestSync(2000) { server ->
+                    server.textDocumentService.typeDefinition(params)
+                } ?: continue
+
+                if (response.isLeft) {
+                    for (loc in response.left.orEmpty()) {
+                        val vf = resolveUriToVirtualFile(client, loc.uri) ?: continue
+                        val startPos = loc.range?.start
+                        results.add(
+                            LspTargetLocation(
+                                file = vf,
+                                zeroBasedLine = startPos?.line ?: 0,
+                                zeroBasedCharacter = startPos?.character ?: 0
+                            )
+                        )
+                    }
+                } else if (response.isRight) {
+                    for (link in response.right.orEmpty()) {
+                        val vf = resolveUriToVirtualFile(client, link.targetUri) ?: continue
+                        val startPos = link.targetSelectionRange?.start ?: link.targetRange?.start
+                        results.add(
+                            LspTargetLocation(
+                                file = vf,
+                                zeroBasedLine = startPos?.line ?: 0,
+                                zeroBasedCharacter = startPos?.character ?: 0
+                            )
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                log.debug("LSP typeDefinition request failed for ${file.path}:$zeroBasedLine:$zeroBasedCharacter", t)
             }
         }
         return results

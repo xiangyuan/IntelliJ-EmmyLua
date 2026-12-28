@@ -50,6 +50,17 @@ impl SourceLocation {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefabClassLink {
+    pub file: String,
+    pub line: usize,
+    pub prefab_name: String,
+    pub outlet_count: usize,
+    #[serde(default)]
+    pub sample_outlets: Vec<String>,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceIndex {
@@ -77,6 +88,10 @@ pub struct SourceIndex {
     /// Owning class/type name -> known field & method names (for duck-type fallback ranking)
     #[serde(default)]
     pub class_members: BTreeMap<String, Vec<String>>,
+
+    /// Lua UI class name -> bound Unity Prefab(s) & LuaOutlet summaries (for editor gutter icons)
+    #[serde(default)]
+    pub class_prefabs: BTreeMap<String, Vec<PrefabClassLink>>,
 }
 
 impl SourceIndex {
@@ -124,6 +139,17 @@ impl SourceIndex {
             .or_insert_with(|| rel_path.into());
     }
 
+    pub fn register_class_prefab(&mut self, class_name: impl Into<String>, link: PrefabClassLink) {
+        let entry = self.class_prefabs.entry(class_name.into()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|e| e.file == link.file) {
+            if link.outlet_count > existing.outlet_count {
+                *existing = link;
+            }
+        } else if entry.len() < 12 {
+            entry.push(link);
+        }
+    }
+
     pub fn merge_from(&mut self, other: &SourceIndex) {
         for (k, v) in &other.symbols {
             self.symbols.insert(k.clone(), v.clone());
@@ -141,6 +167,11 @@ impl SourceIndex {
         }
         for (cls, members) in &other.class_members {
             self.register_class_members(cls.clone(), members.iter().cloned());
+        }
+        for (cls, links) in &other.class_prefabs {
+            for link in links {
+                self.register_class_prefab(cls.clone(), link.clone());
+            }
         }
     }
 

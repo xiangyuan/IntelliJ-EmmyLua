@@ -115,10 +115,13 @@ object LuaEmmyrcConfigBuilder {
             "library" to libraries.toList()
         )
 
+        val autoRequireFn = detection?.preferredAutoRequireFunction
+            ?.takeIf { it.isNotBlank() }
+            ?: "require"
         val completionMap = mapOf(
             "enable" to true,
             "autoRequire" to lspSettings.enableAutoRequire,
-            "autoRequireFunction" to "require",
+            "autoRequireFunction" to autoRequireFn,
             "autoRequireSeparator" to "."
         )
 

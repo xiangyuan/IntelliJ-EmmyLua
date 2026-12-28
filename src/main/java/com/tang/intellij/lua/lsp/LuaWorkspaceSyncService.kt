@@ -17,6 +17,7 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.wm.WindowManager
 import com.intellij.util.Alarm
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -44,6 +45,7 @@ data class WorkspaceDetectionSnapshot(
     val luaSourceRoots: List<String> = emptyList(),
     val requirePatterns: List<String> = emptyList(),
     val requireLikeFunctions: List<String> = emptyList(),
+    val preferredAutoRequireFunction: String = "require",
     val detectedOopFactories: List<String> = emptyList(),
     val suggestedStringRules: List<SuggestedStringRuleSnapshot> = emptyList(),
     val suggestedEventCalls: List<String> = emptyList(),
@@ -59,6 +61,10 @@ data class SyncExecutionResult(
     val message: String,
     val oopClassesCount: Int = 0,
     val unityTypesCount: Int = 0,
+    val csLuaGlobalsCount: Int = 0,
+    val boundPrefabClassesCount: Int = 0,
+    val boundOutletFieldsCount: Int = 0,
+    val elapsedMs: Long = -1L,
     val changed: Boolean = false,
     val detection: WorkspaceDetectionSnapshot? = null
 )
@@ -73,6 +79,13 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
     @Volatile
     var latestDetection: WorkspaceDetectionSnapshot? = null
         private set
+
+    @Volatile
+    var latestSyncResult: SyncExecutionResult? = null
+        private set
+
+    val isSyncing: Boolean
+        get() = running.get()
 
     init {
         val connection = project.messageBus.connect(this)
@@ -108,7 +121,8 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                         break
                     }
                     if (settings.autoSyncUnityMetadata &&
-                        (lower.endsWith(".cs") || lower.endsWith(".dll") || lower.endsWith(".prefab"))
+                        (lower.endsWith(".cs") || lower.endsWith(".dll") ||
+                            lower.endsWith(".prefab") || lower.endsWith(".unity"))
                     ) {
                         shouldSync = true
                         break
@@ -217,6 +231,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
         if (!running.compareAndSet(false, true)) {
             return SyncExecutionResult(false, "Metadata sync is already running.")
         }
+        updateStatusBarWidget()
 
         try {
             val settings = LuaLspSettings.instance
@@ -256,6 +271,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
             }
             val unityCount = unityObj?.get("extractedTypes")?.asInt ?: 0
             val unityDlls = unityObj?.get("scannedDlls")?.asInt ?: 0
+            val csLuaGlobalsCount = unityObj?.get("csLuaGlobals")?.asInt ?: 0
             val unityChanged = unityObj?.get("changed")?.asBoolean ?: false
 
             val staticInferObj = rootJson.getAsJsonObject("staticInfer")
@@ -281,6 +297,8 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                 null
             }
             val prefabNodes = prefabsObj?.get("extractedNodes")?.asInt ?: 0
+            val boundPrefabClasses = prefabsObj?.get("boundLuaClasses")?.asInt ?: 0
+            val boundOutletFields = prefabsObj?.get("boundOutletFields")?.asInt ?: 0
             val prefabChanged = prefabsObj?.get("changed")?.asBoolean ?: false
 
             val snapObj = rootJson.getAsJsonObject("runtimeSnapshot")
@@ -332,10 +350,15 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                     append(unityCount)
                     append(" C# type(s)")
                     if (unityDlls > 0) append(" ($unityDlls DLL)")
+                    if (csLuaGlobalsCount > 0) append(", $csLuaGlobalsCount C# global(s)")
                 }
                 if (protoCount > 0) append(", $protoCount proto msg(s)")
                 if (configCount > 0) append(", $configCount config table(s)")
-                if (prefabNodes > 0) append(", $prefabNodes prefab UI node(s)")
+                if (boundPrefabClasses > 0) {
+                    append(", $boundPrefabClasses UI class(es) ($boundOutletFields outlet(s))")
+                } else if (prefabNodes > 0) {
+                    append(", $prefabNodes prefab UI node(s)")
+                }
                 if (emmyrcWritten) append(", created .emmyrc.json")
                 if (elapsedMs >= 0) {
                     append(" in ${elapsedMs}ms")
@@ -347,23 +370,42 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
             if (notifyUser) {
                 notify(summary, NotificationType.INFORMATION)
             }
-            return SyncExecutionResult(
+            val execResult = SyncExecutionResult(
                 success = true,
                 message = summary,
                 oopClassesCount = oopCount,
                 unityTypesCount = unityCount,
+                csLuaGlobalsCount = csLuaGlobalsCount,
+                boundPrefabClassesCount = boundPrefabClasses,
+                boundOutletFieldsCount = boundOutletFields,
+                elapsedMs = elapsedMs,
                 changed = anyChanged,
                 detection = detection
             )
+            latestSyncResult = execResult
+            return execResult
         } catch (t: Throwable) {
             log.warn("Failed to run emmy_luals sync-meta", t)
             val err = "Metadata sync failed: ${t.message}"
             if (notifyUser) {
                 notify(err, NotificationType.WARNING)
             }
-            return SyncExecutionResult(false, err)
+            val failResult = SyncExecutionResult(false, err)
+            latestSyncResult = failResult
+            return failResult
         } finally {
             running.set(false)
+            updateStatusBarWidget()
+        }
+    }
+
+    private fun updateStatusBarWidget() {
+        if (project.isDisposed) return
+        ApplicationManager.getApplication().invokeLater {
+            if (!project.isDisposed) {
+                WindowManager.getInstance().getStatusBar(project)
+                    ?.updateWidget(LuaLspStatusBarWidgetFactory.WIDGET_ID)
+            }
         }
     }
 

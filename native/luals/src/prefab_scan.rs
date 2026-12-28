@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 
 use crate::oop_synth::write_if_changed;
 use crate::project_detect::{is_ignored_dir, relative_posix_path};
-use crate::source_index::{SourceIndex, SourceLocation};
+use crate::source_index::{PrefabClassLink, SourceIndex, SourceLocation};
 use crate::unity_scan::is_valid_ident;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,9 +103,11 @@ pub fn scan_unity_prefabs_with_classes(
         });
     }
 
-    // Single-pass walk over `Assets/` collecting `.cs.meta` script GUIDs, `.prefab`, and `.unity` paths
+    // Single-pass walk over `Assets/` collecting `.cs.meta` script GUIDs, `.prefab.meta` GUIDs,
+    // `.prefab`, and `.unity` paths
     let mut guid_to_script: BTreeMap<String, String> = BTreeMap::new();
     let mut guid_to_cs_path: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut guid_to_prefab_rel: BTreeMap<String, String> = BTreeMap::new();
     let mut prefab_paths: Vec<(std::path::PathBuf, bool)> = Vec::new(); // (path, is_scene)
 
     for entry in WalkDir::new(&assets_dir)
@@ -135,6 +137,18 @@ pub fn scan_unity_prefabs_with_classes(
                     guid_to_cs_path.insert(guid, cs_path);
                 }
             }
+        } else if fname.ends_with(".prefab.meta") {
+            if let Ok(meta_text) = fs::read_to_string(path)
+                && let Some(guid) = meta_text
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("guid:"))
+                    .map(|g| g.trim().to_string())
+            {
+                let prefab_path = path.with_extension("");
+                if prefab_path.is_file() {
+                    guid_to_prefab_rel.insert(guid, relative_posix_path(workspace_root, &prefab_path));
+                }
+            }
         } else if fname.ends_with(".prefab") {
             prefab_paths.push((path.to_path_buf(), false));
         } else if fname.ends_with(".unity") {
@@ -146,6 +160,8 @@ pub fn scan_unity_prefabs_with_classes(
     let mut resolved_guid_full_types: BTreeMap<String, String> = BTreeMap::new();
     let mut prefabs: Vec<PrefabUiInfo> = Vec::new();
     let mut lua_class_bindings: BTreeMap<String, LuaClassPrefabBinding> = BTreeMap::new();
+    let mut base_bindings_by_rel: BTreeMap<String, Vec<LuaClassPrefabBinding>> = BTreeMap::new();
+    let mut variant_overrides: Vec<RawPrefabVariantOverride> = Vec::new();
     let mut referenced_cs_types: BTreeSet<String> = BTreeSet::new();
     let mut total_nodes = 0usize;
 
@@ -168,13 +184,17 @@ pub fn scan_unity_prefabs_with_classes(
             || content.contains("LuaPath:")
             || content.contains("luaPath:")
             || content.contains("LuaScript:");
+        let has_variant_override = content.contains("--- !u!1001")
+            && (content.contains("outletInfos.Array.data[")
+                || content.contains("propertyPath: UILuaPath")
+                || content.contains("propertyPath: LuaPath"));
         let is_ui_prefab = !*is_scene
             && (content.contains("!u!224 ")
                 || content.contains("m_OnClick:")
                 || content.contains("m_FontData:")
                 || content.contains("m_fontAsset:"));
 
-        if !has_outlet_or_lua_path && !is_ui_prefab {
+        if !has_outlet_or_lua_path && !has_variant_override && !is_ui_prefab {
             continue;
         }
 
@@ -196,7 +216,11 @@ pub fn scan_unity_prefabs_with_classes(
                 &guid_to_cs_path,
                 &mut resolved_guid_full_types,
             );
+            if !parsed_bindings.is_empty() {
+                base_bindings_by_rel.insert(rel.clone(), parsed_bindings.clone());
+            }
             for binding in parsed_bindings {
+                record_class_prefab_link(source_index, &binding, &rel, &prefab_name);
                 if let Some(ref ctrl) = binding.controller_type {
                     let clean = ctrl.strip_prefix("CS.").unwrap_or(ctrl);
                     if !clean.is_empty() {
@@ -210,6 +234,11 @@ pub fn scan_unity_prefabs_with_classes(
                 }
                 merge_lua_class_binding(&mut lua_class_bindings, binding);
             }
+        }
+
+        // 1b. Collect Nested Prefab / Prefab Variant `!u!1001` `m_Modifications` overrides
+        if has_variant_override {
+            variant_overrides.extend(parse_prefab_variant_overrides(&content, &rel, &prefab_name));
         }
 
         // 2. Extract Transform/RectTransform node paths for UI prefabs (`<= 2MB` for speed)
@@ -231,6 +260,59 @@ pub fn scan_unity_prefabs_with_classes(
                     nodes,
                 });
             }
+        }
+    }
+
+    // Pass 2: Apply Nested Prefab / Prefab Variant `!u!1001` `m_Modifications` overrides
+    for var_ov in variant_overrides {
+        let base_bindings = var_ov
+            .source_prefab_guid
+            .as_deref()
+            .and_then(|g| guid_to_prefab_rel.get(g))
+            .and_then(|rel| base_bindings_by_rel.get(rel));
+
+        let mut derived = if let Some(override_lua_path) = var_ov.lua_path_override.as_deref()
+            && let Some(cls_name) = resolve_lua_class_from_path(override_lua_path)
+        {
+            let mut b = base_bindings
+                .and_then(|list| list.first())
+                .cloned()
+                .unwrap_or_else(|| LuaClassPrefabBinding {
+                    class_name: cls_name.clone(),
+                    controller_type: None,
+                    source_prefabs: BTreeSet::new(),
+                    binding_loc: SourceLocation::new(&var_ov.rel_file, var_ov.line, "prefab_outlet"),
+                    fields: BTreeMap::new(),
+                });
+            b.class_name = cls_name;
+            b.binding_loc = SourceLocation::new(&var_ov.rel_file, var_ov.line, "prefab_outlet");
+            b.source_prefabs.insert(var_ov.prefab_name.clone());
+            vec![b]
+        } else if let Some(list) = base_bindings {
+            list.clone()
+        } else {
+            Vec::new()
+        };
+
+        for b in &mut derived {
+            for (fname, raw_comp, fline) in &var_ov.outlet_overrides {
+                let (norm_raw, lua_ty) = normalize_outlet_component_type(raw_comp);
+                if !norm_raw.is_empty() {
+                    referenced_cs_types.insert(norm_raw.clone());
+                }
+                b.fields.insert(
+                    fname.clone(),
+                    OutletFieldBinding {
+                        name: fname.clone(),
+                        raw_component_type: norm_raw,
+                        lua_type: lua_ty,
+                        rel_file: var_ov.rel_file.clone(),
+                        line: *fline,
+                    },
+                );
+            }
+            record_class_prefab_link(source_index, b, &var_ov.rel_file, &var_ov.prefab_name);
+            merge_lua_class_binding(&mut lua_class_bindings, b.clone());
         }
     }
 
@@ -943,6 +1025,150 @@ fn resolve_full_cs_type_for_guid(
     };
     cache.insert(guid.to_string(), full.clone());
     Some(full)
+}
+
+struct RawPrefabVariantOverride {
+    rel_file: String,
+    prefab_name: String,
+    line: usize,
+    source_prefab_guid: Option<String>,
+    lua_path_override: Option<String>,
+    outlet_overrides: Vec<(String, String, usize)>,
+}
+
+fn record_class_prefab_link(
+    source_index: &mut SourceIndex,
+    binding: &LuaClassPrefabBinding,
+    rel_file: &str,
+    prefab_name: &str,
+) {
+    let sample_outlets: Vec<String> = binding.fields.keys().take(8).cloned().collect();
+    source_index.register_class_prefab(
+        &binding.class_name,
+        PrefabClassLink {
+            file: rel_file.to_string(),
+            line: binding.binding_loc.line,
+            prefab_name: prefab_name.to_string(),
+            outlet_count: binding.fields.len(),
+            sample_outlets,
+        },
+    );
+}
+
+fn parse_prefab_variant_overrides(
+    content: &str,
+    rel_file: &str,
+    prefab_name: &str,
+) -> Vec<RawPrefabVariantOverride> {
+    let mut out = Vec::new();
+    let mut in_instance = false;
+    let mut inst_line = 1usize;
+    let mut source_guid: Option<String> = None;
+    let mut lua_path_override: Option<String> = None;
+    let mut cur_prop_path: Option<(String, usize)> = None;
+    let mut indexed_names: BTreeMap<usize, (String, usize)> = BTreeMap::new();
+    let mut indexed_types: BTreeMap<usize, String> = BTreeMap::new();
+
+    let flush_instance = |out: &mut Vec<RawPrefabVariantOverride>,
+                          inst_line: usize,
+                          source_guid: &mut Option<String>,
+                          lua_path_override: &mut Option<String>,
+                          indexed_names: &mut BTreeMap<usize, (String, usize)>,
+                          indexed_types: &mut BTreeMap<usize, String>| {
+        let mut outlet_overrides = Vec::new();
+        for (idx, (name, line)) in std::mem::take(indexed_names) {
+            let comp = indexed_types.remove(&idx).unwrap_or_default();
+            if is_valid_ident(&name) {
+                outlet_overrides.push((name, comp, line));
+            }
+        }
+        indexed_types.clear();
+        let lpath = lua_path_override.take();
+        let sguid = source_guid.take();
+        if lpath.is_some() || !outlet_overrides.is_empty() {
+            out.push(RawPrefabVariantOverride {
+                rel_file: rel_file.to_string(),
+                prefab_name: prefab_name.to_string(),
+                line: inst_line,
+                source_prefab_guid: sguid,
+                lua_path_override: lpath,
+                outlet_overrides,
+            });
+        }
+    };
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if let Some(header) = trimmed.strip_prefix("--- !u!") {
+            if in_instance {
+                flush_instance(
+                    &mut out,
+                    inst_line,
+                    &mut source_guid,
+                    &mut lua_path_override,
+                    &mut indexed_names,
+                    &mut indexed_types,
+                );
+            }
+            let cid = header
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            in_instance = cid == 1001;
+            inst_line = line_no;
+            cur_prop_path = None;
+            continue;
+        }
+        if !in_instance {
+            continue;
+        }
+        if trimmed.starts_with("m_SourcePrefab:") {
+            source_guid = extract_guid(trimmed);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("propertyPath:") {
+            cur_prop_path = Some((rest.trim().to_string(), line_no));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("value:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if let Some((ref pp, pline)) = cur_prop_path {
+                if matches!(
+                    pp.as_str(),
+                    "UILuaPath" | "LuaPath" | "luaPath" | "LuaScript" | "ScriptPath"
+                ) && !val.is_empty()
+                {
+                    lua_path_override = Some(val.to_string());
+                    inst_line = pline;
+                } else if let Some(after_data) = pp.strip_prefix("outletInfos.Array.data[")
+                    && let Some((idx_str, suffix)) = after_data.split_once("].")
+                    && let Ok(arr_idx) = idx_str.parse::<usize>()
+                {
+                    if suffix == "Name" && !val.is_empty() {
+                        indexed_names.insert(arr_idx, (val.to_string(), pline));
+                    } else if suffix == "ComponentType" {
+                        indexed_types.insert(arr_idx, val.to_string());
+                    }
+                }
+            }
+            cur_prop_path = None;
+        }
+    }
+
+    if in_instance {
+        flush_instance(
+            &mut out,
+            inst_line,
+            &mut source_guid,
+            &mut lua_path_override,
+            &mut indexed_names,
+            &mut indexed_types,
+        );
+    }
+
+    out
 }
 
 fn merge_lua_class_binding(

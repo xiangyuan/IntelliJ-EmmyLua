@@ -52,5 +52,5 @@ class EmmyLuaLspClientDescriptor(project: Project) :
         )
     }
 
-    override val lspCustomization: LspCustomization = EmmyLuaLspCustomization(project)
+    override val lspCustomization: LspCustomization = createEmmyLuaLspCustomization(project)
 }

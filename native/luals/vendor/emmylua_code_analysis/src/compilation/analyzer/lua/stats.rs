@@ -262,11 +262,15 @@ fn set_index_expr_owner(analyzer: &mut LuaAnalyzer, var_expr: LuaVarExpr) -> Opt
                 }
                 LuaType::Ref(ref_id) => {
                     let member_owner = LuaMemberOwner::Type(ref_id);
-                    analyzer.db.get_member_index_mut().set_member_owner(
-                        member_owner,
-                        member_id.file_id,
-                        member_id,
-                    );
+                    if index_expr.get_parent::<LuaFuncStat>().is_some() {
+                        add_member(analyzer.db, member_owner, member_id);
+                    } else {
+                        analyzer.db.get_member_index_mut().set_member_owner(
+                            member_owner,
+                            member_id.file_id,
+                            member_id,
+                        );
+                    }
                     return Some(());
                 }
                 // is ref need extend field?

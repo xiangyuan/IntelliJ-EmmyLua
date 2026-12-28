@@ -213,7 +213,7 @@ class LuaEmmyrcWizardDialog(
             "completion" to linkedMapOf(
                 "enable" to true,
                 "autoRequire" to autoRequireCheck.isSelected,
-                "autoRequireFunction" to "require",
+                "autoRequireFunction" to detection.preferredAutoRequireFunction.ifBlank { "require" },
                 "autoRequireSeparator" to "."
             ),
             "diagnostics" to linkedMapOf(

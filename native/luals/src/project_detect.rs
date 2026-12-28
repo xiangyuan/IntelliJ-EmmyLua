@@ -86,6 +86,8 @@ pub struct ProjectDetectionReport {
     pub lua_source_roots: Vec<String>,
     pub require_patterns: Vec<String>,
     pub require_like_functions: Vec<String>,
+    #[serde(default = "default_auto_require_function")]
+    pub preferred_auto_require_function: String,
     pub detected_oop_factories: Vec<String>,
     #[serde(default)]
     pub suggested_string_rules: Vec<SuggestedStringRule>,
@@ -97,6 +99,10 @@ pub struct ProjectDetectionReport {
     pub has_rules_json: bool,
     pub has_unity_editor_api_stubs: bool,
     pub has_generated_meta: bool,
+}
+
+fn default_auto_require_function() -> String {
+    "require".to_string()
 }
 
 pub fn is_ignored_dir(entry: &DirEntry) -> bool {
@@ -377,6 +383,22 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
     let (suggested_string_rules, suggested_event_calls) =
         build_suggested_string_rules(&string_call_stats, &detected_require_like);
 
+    // Choose preferred auto-require function: if a require-like function (e.g. `import`) is
+    // heavily used and outnumbers `require`, auto-import completions should insert `import(...)`!
+    let require_hits = string_call_stats.get("require").map(|(c, _)| *c).unwrap_or(0);
+    let mut preferred_auto_require_function = "require".to_string();
+    let mut best_alt_hits = 0usize;
+    for func in &detected_require_like {
+        if func == "dofile" || func == "loadfile" {
+            continue;
+        }
+        let hits = string_call_stats.get(func).map(|(c, _)| *c).unwrap_or(0);
+        if hits >= 5 && hits > require_hits && hits > best_alt_hits {
+            best_alt_hits = hits;
+            preferred_auto_require_function = func.clone();
+        }
+    }
+
     ProjectDetectionReport {
         workspace_root: workspace_root.to_string_lossy().to_string(),
         is_unity_project,
@@ -391,6 +413,7 @@ pub fn detect_project(workspace_root: &Path) -> ProjectDetectionReport {
         lua_source_roots,
         require_patterns,
         require_like_functions: detected_require_like.into_iter().collect(),
+        preferred_auto_require_function,
         detected_oop_factories: detected_oop_factories.into_iter().collect(),
         suggested_string_rules,
         suggested_event_calls,
@@ -461,7 +484,7 @@ pub fn build_recommended_emmyrc(report: &ProjectDetectionReport) -> serde_json::
         "completion": {
             "enable": true,
             "autoRequire": true,
-            "autoRequireFunction": "require",
+            "autoRequireFunction": report.preferred_auto_require_function,
             "autoRequireSeparator": "."
         },
         "diagnostics": {

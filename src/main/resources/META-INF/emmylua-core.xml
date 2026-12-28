@@ -71,6 +71,7 @@
 
         <!--navigate-->
         <gotoDeclarationHandler implementation="com.tang.intellij.lua.lsp.LuaCrossLangGotoHandler" order="first"/>
+        <typeDeclarationProvider implementation="com.tang.intellij.lua.lsp.LuaLspTypeDeclarationProvider"/>
         <gotoClassContributor implementation="com.tang.intellij.lua.editor.LuaClassNavigationContributor"/>
         <gotoSymbolContributor implementation="com.tang.intellij.lua.editor.LuaSymbolNavigationContributor"/>
         <breadcrumbsInfoProvider implementation="com.tang.intellij.lua.editor.LuaBreadcrumbsProvider"/>
@@ -82,6 +83,8 @@
 
         <!--codeInsight-->
         <codeInsight.lineMarkerProvider language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaLineMarkerProvider"/>
+        <codeInsight.lineMarkerProvider language="Lua" implementationClass="com.tang.intellij.lua.lsp.LuaUnityGutterLineMarkerProvider"/>
+        <statusBarWidgetFactory id="EmmyLua.LspStatusWidget" implementation="com.tang.intellij.lua.lsp.LuaLspStatusBarWidgetFactory"/>
         <codeInsight.parameterNameHints language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaParameterHintsProvider"/>
         <codeInsight.parameterInfo language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaParameterInfoHandler"/>
         <codeInsight.template.postfixTemplateProvider language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.postfix.LuaPostfixTemplateProvider"/>

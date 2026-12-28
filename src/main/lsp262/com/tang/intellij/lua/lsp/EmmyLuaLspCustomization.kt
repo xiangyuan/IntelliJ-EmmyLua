@@ -15,16 +15,19 @@ import com.intellij.platform.lsp.api.customization.LspFindReferencesDisabled
 import com.intellij.platform.lsp.api.customization.LspFormattingSupport
 import com.intellij.platform.lsp.api.customization.LspInlayHintSupport
 import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
+import com.intellij.platform.lsp.api.customization.LspSymbolKindCustomizer
 import com.intellij.psi.PsiFile
 import com.tang.intellij.lua.highlighting.LuaHighlightingData
 import com.tang.intellij.lua.lang.LuaIcons
 import org.eclipse.lsp4j.Command
 import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.CompletionItemKind
+import org.eclipse.lsp4j.CompletionItemTag
+import org.eclipse.lsp4j.SymbolKind
 import java.awt.event.MouseEvent
 import javax.swing.Icon
 
-class EmmyLuaLspCustomization(private val project: Project) : LspCustomization() {
+open class EmmyLuaLspCustomization(protected val project: Project) : LspCustomization() {
 
     override val completionCustomizer = object : LspCompletionSupport() {
         override fun getIcon(item: CompletionItem): Icon? {
@@ -37,6 +40,28 @@ class EmmyLuaLspCustomization(private val project: Project) : LspCustomization()
                 CompletionItemKind.Module -> LuaIcons.FILE
                 CompletionItemKind.Enum, CompletionItemKind.EnumMember -> LuaIcons.CLASS_FIELD
                 else -> super.getIcon(item)
+            }
+        }
+
+        override fun isStrikeout(item: CompletionItem): Boolean {
+            if (item.tags?.contains(CompletionItemTag.Deprecated) == true) {
+                return true
+            }
+            @Suppress("DEPRECATION")
+            return item.deprecated == true || super.isStrikeout(item)
+        }
+    }
+
+    override val symbolKindCustomizer = object : LspSymbolKindCustomizer() {
+        override fun getIcon(kind: SymbolKind): Icon? {
+            return when (kind) {
+                SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct -> LuaIcons.CLASS
+                SymbolKind.Method, SymbolKind.Constructor -> LuaIcons.CLASS_METHOD
+                SymbolKind.Function -> LuaIcons.LOCAL_FUNCTION
+                SymbolKind.Field, SymbolKind.Property, SymbolKind.Enum, SymbolKind.EnumMember -> LuaIcons.CLASS_FIELD
+                SymbolKind.Variable, SymbolKind.Constant -> LuaIcons.LOCAL_VAR
+                SymbolKind.Module, SymbolKind.Namespace, SymbolKind.File -> LuaIcons.FILE
+                else -> super.getIcon(kind)
             }
         }
     }

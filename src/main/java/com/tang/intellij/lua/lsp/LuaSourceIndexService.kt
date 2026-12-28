@@ -22,6 +22,14 @@ data class IndexedSourceLocation(
     val owner: String? = null
 )
 
+data class PrefabClassLinkData(
+    val file: String = "",
+    val line: Int = 1,
+    val prefabName: String = "",
+    val outletCount: Int = 0,
+    val sampleOutlets: List<String> = emptyList()
+)
+
 data class SourceIndexData(
     val symbols: Map<String, IndexedSourceLocation> = emptyMap(),
     @SerializedName("stringTargets")
@@ -31,7 +39,9 @@ data class SourceIndexData(
     @SerializedName("memberIndex")
     val memberIndex: Map<String, List<IndexedSourceLocation>> = emptyMap(),
     @SerializedName("classMembers")
-    val classMembers: Map<String, List<String>> = emptyMap()
+    val classMembers: Map<String, List<String>> = emptyMap(),
+    @SerializedName("classPrefabs")
+    val classPrefabs: Map<String, List<PrefabClassLinkData>> = emptyMap()
 )
 
 @Service(Service.Level.PROJECT)
@@ -109,6 +119,11 @@ class LuaSourceIndexService(private val project: Project) {
     fun getClassMembers(owner: String?): Set<String> {
         if (owner.isNullOrBlank()) return emptySet()
         return getIndex().classMembers[owner]?.toSet().orEmpty()
+    }
+
+    fun getBoundPrefabs(className: String?): List<PrefabClassLinkData> {
+        if (className.isNullOrBlank()) return emptyList()
+        return getIndex().classPrefabs[className].orEmpty()
     }
 
     fun isGeneratedStubFile(file: VirtualFile?): Boolean {

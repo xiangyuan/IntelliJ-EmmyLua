@@ -212,7 +212,12 @@ project(":") {
     sourceSets {
         main {
             if (buildVersionData.supportsNativeLsp) {
-                java.srcDirs("gen", "src/main/compat", "src/main/lsp262")
+                val lspVerDir = if (buildVersionData.sinceBuild >= "263") {
+                    "src/main/lsp263"
+                } else {
+                    "src/main/lsp262only"
+                }
+                java.srcDirs("gen", "src/main/compat", "src/main/lsp262", lspVerDir)
             } else {
                 java.srcDirs("gen", "src/main/compat")
             }
