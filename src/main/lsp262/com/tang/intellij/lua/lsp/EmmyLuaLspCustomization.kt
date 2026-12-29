@@ -30,6 +30,24 @@ import javax.swing.Icon
 open class EmmyLuaLspCustomization(protected val project: Project) : LspCustomization() {
 
     override val completionCustomizer = object : LspCompletionSupport() {
+        override fun isTriggerCharacterRespected(charTyped: Char): Boolean {
+            // Avoid firing full LSP completion storms on Space (` `) or punctuation like `(`, `[`, `#`
+            return charTyped in setOf('.', ':', '@', '/', '\\', '"', '\'')
+        }
+
+        override fun shouldResolveCompletionItem(item: CompletionItem): Boolean {
+            // Skip redundant `completionItem/resolve` RPC round-trips for keywords, snippets,
+            // or auto-require items that already carry module detail in `labelDetails`.
+            if (item.data == null) return false
+            if (item.kind == CompletionItemKind.Keyword || item.kind == CompletionItemKind.Snippet) {
+                return false
+            }
+            if (!item.detail.isNullOrBlank() || !item.labelDetails?.detail.isNullOrBlank()) {
+                return false
+            }
+            return true
+        }
+
         override fun getIcon(item: CompletionItem): Icon? {
             return when (item.kind) {
                 CompletionItemKind.Class, CompletionItemKind.Interface, CompletionItemKind.Struct -> LuaIcons.CLASS

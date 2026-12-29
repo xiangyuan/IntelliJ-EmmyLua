@@ -33,3 +33,4 @@ strip = "symbols"
 
 [patch.crates-io]
 emmylua_code_analysis = { path = "vendor/emmylua_code_analysis" }
+emmylua_ls = { path = "vendor/emmylua_ls" }

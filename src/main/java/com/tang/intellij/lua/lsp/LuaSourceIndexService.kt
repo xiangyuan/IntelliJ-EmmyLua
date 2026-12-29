@@ -2,6 +2,8 @@ package com.tang.intellij.lua.lsp
 
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class IndexedSourceLocation(
     val file: String = "",
@@ -68,31 +71,78 @@ data class SourceIndexData(
 class LuaSourceIndexService(private val project: Project) {
     private val log = Logger.getInstance(LuaSourceIndexService::class.java)
     private val gson = Gson()
+    private val reloading = AtomicBoolean(false)
 
     @Volatile
     private var cachedMtime: Long = -1L
 
     @Volatile
+    private var lastStatCheckMs: Long = 0L
+
+    @Volatile
     private var cachedData: SourceIndexData = SourceIndexData()
 
+    /**
+     * Always non-blocking (`O(1)` in-memory read): NEVER parses 13–22 MB `source_index.json`
+     * synchronously inside a ReadAction or on the EDT! If the file on disk is newer than the
+     * cached snapshot, kicks off an asynchronous background reload and returns the current
+     * cached snapshot immediately so typing, completion, and gutter passes never stall.
+     */
     fun getIndex(): SourceIndexData {
-        val basePath = project.basePath ?: return SourceIndexData()
-        val indexPath = Paths.get(basePath, ".emmy", "generated", "source_index.json")
-        if (!Files.isRegularFile(indexPath)) {
-            return SourceIndexData()
+        val now = System.currentTimeMillis()
+        if (now - lastStatCheckMs >= 3000L && !reloading.get()) {
+            lastStatCheckMs = now
+            val basePath = project.basePath
+            if (basePath != null) {
+                val indexPath = Paths.get(basePath, ".emmy", "generated", "source_index.json")
+                try {
+                    if (Files.isRegularFile(indexPath)) {
+                        val mtime = Files.getLastModifiedTime(indexPath).toMillis()
+                        if (mtime != cachedMtime) {
+                            reloadAsync(refreshEditorsWhenLoaded = cachedMtime < 0L)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
         }
-        return try {
-            val mtime = Files.getLastModifiedTime(indexPath).toMillis()
-            if (mtime != cachedMtime) {
+        return cachedData
+    }
+
+    /**
+     * Reloads `.emmy/generated/source_index.json` asynchronously on a pooled thread.
+     */
+    fun reloadAsync(refreshEditorsWhenLoaded: Boolean = false) {
+        if (project.isDisposed) return
+        val basePath = project.basePath ?: return
+        val indexPath = Paths.get(basePath, ".emmy", "generated", "source_index.json")
+        if (!reloading.compareAndSet(false, true)) return
+
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                if (project.isDisposed || !Files.isRegularFile(indexPath)) return@executeOnPooledThread
+                val mtime = Files.getLastModifiedTime(indexPath).toMillis()
+                if (mtime == cachedMtime) return@executeOnPooledThread
+                val wasEmpty = cachedMtime < 0L
                 val json = Files.readString(indexPath, StandardCharsets.UTF_8)
                 val parsed = gson.fromJson(json, SourceIndexData::class.java) ?: SourceIndexData()
                 cachedData = parsed
                 cachedMtime = mtime
+                lastStatCheckMs = System.currentTimeMillis()
+
+                if ((refreshEditorsWhenLoaded || wasEmpty) && !project.isDisposed) {
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            DaemonCodeAnalyzer.getInstance(project).restart()
+                            LuaLspStatusBarWidgetFactory.updateNow(project)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                log.warn("Failed to load .emmy/generated/source_index.json", t)
+            } finally {
+                reloading.set(false)
             }
-            cachedData
-        } catch (t: Throwable) {
-            log.warn("Failed to load .emmy/generated/source_index.json", t)
-            cachedData
         }
     }
 

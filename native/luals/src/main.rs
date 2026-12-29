@@ -98,6 +98,9 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
         raw_args
     };
 
+    // Guard against orphaned 100%-CPU LSP processes if the parent IDE crashes or restarts
+    spawn_parent_exit_watchdog();
+
     let cmd_args = <CmdArgs as emmylua_ls::Parser>::parse_from(ls_args);
     emmylua_ls::run_ls(cmd_args).await?;
     Ok(())
@@ -197,3 +200,26 @@ fn run_extension_command(cli: Cli) -> Result<(), Box<dyn Error + Sync + Send>> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn spawn_parent_exit_watchdog() {
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    let initial_ppid = unsafe { getppid() };
+    if initial_ppid <= 1 {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let cur_ppid = unsafe { getppid() };
+            if cur_ppid <= 1 || cur_ppid != initial_ppid {
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_parent_exit_watchdog() {}

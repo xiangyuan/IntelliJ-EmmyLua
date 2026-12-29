@@ -39,6 +39,9 @@ import com.tang.intellij.lua.psi.LuaTypes
 class LuaTypedHandler : TypedHandlerDelegate() {
 
     override fun checkAutoPopup(charTyped: Char, project: Project, editor: Editor, file: PsiFile): Result {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return Result.CONTINUE
+        }
         if (file.fileType == LuaFileType.INSTANCE) {
             if (charTyped == ':' || charTyped == '@') {
                 AutoPopupController.getInstance(project).autoPopupMemberLookup(editor, null)
@@ -56,6 +59,9 @@ class LuaTypedHandler : TypedHandlerDelegate() {
     }
 
     override fun beforeCharTyped(c: Char, project: Project, editor: Editor, file: PsiFile, fileType: FileType): Result {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(project)) {
+            return super.charTyped(c, project, editor, file)
+        }
         if (file.fileType == LuaFileType.INSTANCE) {
             // function() <caret> end 自动加上end
             if (c == '(') {

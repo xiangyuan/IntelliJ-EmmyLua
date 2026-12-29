@@ -98,6 +98,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                 if (!settings.enableOopSynthesis && !settings.autoSyncUnityMetadata) return
 
                 var shouldSync = false
+                var nonLuaMetadataChanged = false
                 var unityEditorApiChanged = false
                 for (event in events) {
                     val path = event.path
@@ -107,6 +108,7 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                     }
                     if (path.contains("/.emmy/unity-api/") || path.contains("\\.emmy\\unity-api\\")) {
                         unityEditorApiChanged = true
+                        nonLuaMetadataChanged = true
                         shouldSync = true
                         break
                     }
@@ -114,28 +116,34 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                     if (lower.endsWith("/.emmy/rules.json") || lower.endsWith("\\.emmy\\rules.json") ||
                         lower.endsWith("/.emmy/runtime-snapshot.json") || lower.endsWith("\\.emmy\\runtime-snapshot.json")
                     ) {
+                        nonLuaMetadataChanged = true
                         shouldSync = true
                         break
                     }
                     if (settings.enableOopSynthesis && (lower.endsWith(".lua") || lower.endsWith(".lua.txt"))) {
                         shouldSync = true
-                        break
+                        // keep scanning to see if any non-lua asset also changed
                     }
                     if (settings.autoSyncUnityMetadata &&
                         (lower.endsWith(".cs") || lower.endsWith(".dll") ||
                             lower.endsWith(".prefab") || lower.endsWith(".unity"))
                     ) {
+                        nonLuaMetadataChanged = true
                         shouldSync = true
                         break
                     }
                     if (lower.endsWith(".proto") || lower.endsWith(".sproto") || lower.endsWith(".csv")) {
+                        nonLuaMetadataChanged = true
                         shouldSync = true
                         break
                     }
                 }
 
                 if (shouldSync) {
-                    scheduleSync(restartIfChanged = unityEditorApiChanged)
+                    // Use a calmer 8s debounce for routine `.lua` auto-saves during active typing
+                    // so we never churn CPU or interrupt code completion; keep C#/Prefab/Rules snappy at 2.5s.
+                    val delay = if (nonLuaMetadataChanged) 2500 else 8000
+                    scheduleSync(delayMs = delay, restartIfChanged = unityEditorApiChanged)
                 }
             }
         })
@@ -311,20 +319,30 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
             val cacheHitsArr = rootJson.getAsJsonArray("cacheHits")
             val cacheHitsCount = cacheHitsArr?.size() ?: 0
 
-            val anyChanged = oopChanged || unityChanged || staticChanged || stringChanged ||
-                protoChanged || configChanged || prefabChanged || snapChanged ||
-                sourceIndexChanged || emmyrcWritten
-            if (anyChanged) {
+            val stubsChanged = oopChanged || unityChanged || staticChanged || stringChanged ||
+                protoChanged || configChanged || prefabChanged || snapChanged || emmyrcWritten
+            val anyChanged = stubsChanged || sourceIndexChanged
+            val isFirstSync = latestSyncResult == null
+
+            // Only refresh IntelliJ VFS for `.emmy/generated` when actual `.d.lua` / `.emmyrc.json`
+            // files changed! Refreshing VFS on `source_index.json`-only edits forces Rider into Dumb Mode
+            // during active typing even though `LuaSourceIndexService` reads `source_index.json` via NIO.
+            if (stubsChanged) {
                 val genPath = Paths.get(basePath, ".emmy", "generated")
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(genPath)?.refresh(true, true)
                 if ((restartLspOnChange || emmyrcWritten) && LuaAnalysisEngineMode.isLspActive(project)) {
                     LuaLspLifecycleBridge.instance.restart(project)
                 }
             }
-            // Refresh open editors' gutter icons (Unity Prefab / C# Bridge / OOP hierarchy) immediately!
-            ApplicationManager.getApplication().invokeLater {
-                if (!project.isDisposed) {
-                    DaemonCodeAnalyzer.getInstance(project).restart()
+            if (sourceIndexChanged || isFirstSync) {
+                LuaSourceIndexService.getInstance(project).reloadAsync(
+                    refreshEditorsWhenLoaded = isFirstSync || prefabChanged || unityChanged || oopChanged
+                )
+            } else if (prefabChanged || unityChanged || oopChanged) {
+                ApplicationManager.getApplication().invokeLater {
+                    if (!project.isDisposed) {
+                        DaemonCodeAnalyzer.getInstance(project).restart()
+                    }
                 }
             }
 
@@ -465,6 +483,9 @@ class LuaWorkspaceStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
         if (project.isDisposed || project.isDefault) return
         if (!LuaAnalysisEngineMode.isLspActive(project)) return
+
+        // Pre-warm cached `source_index.json` asynchronously so gutter icons & status bar are instant
+        LuaSourceIndexService.getInstance(project).reloadAsync(refreshEditorsWhenLoaded = true)
 
         val syncService = LuaWorkspaceSyncService.getInstance(project)
         val settings = LuaLspSettings.instance

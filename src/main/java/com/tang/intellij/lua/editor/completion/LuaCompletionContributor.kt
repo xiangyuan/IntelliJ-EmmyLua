@@ -90,6 +90,9 @@ class LuaCompletionContributor : CompletionContributor() {
     }
 
     override fun beforeCompletion(context: CompletionInitializationContext) {
+        if (com.tang.intellij.lua.lsp.LuaAnalysisEngineMode.isLspActive(context.project)) {
+            return
+        }
         suggestWords = true
         val file = context.file
         if (file is LuaPsiFile) {

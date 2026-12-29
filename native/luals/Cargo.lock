@@ -530,8 +530,6 @@ dependencies = [
 [[package]]
 name = "emmylua_ls"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca38caa65d7edc2fbb8a71fa3d66db34425728dfbf0945f32b9231ca1af572e6"
 dependencies = [
  "chrono",
  "clap",
