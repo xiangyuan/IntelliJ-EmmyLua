@@ -88,7 +88,14 @@ class LuaUnityGutterLineMarkerProvider : LineMarkerProviderDescriptor() {
                             element.textRange,
                             LuaIcons.UNITY_PREFAB,
                             { tooltip },
-                            { mouseEvent, elt -> navigateToPrefabs(elt.project, prefabs, mouseEvent) },
+                            { mouseEvent, elt ->
+                                LuaUnityPrefabInspectorPopup.show(
+                                    project = elt.project,
+                                    className = className,
+                                    prefabs = prefabs,
+                                    mouseEvent = mouseEvent
+                                )
+                            },
                             GutterIconRenderer.Alignment.LEFT,
                             { "Unity Prefab binding for $className" }
                         )
@@ -316,7 +323,7 @@ class LuaUnityGutterLineMarkerProvider : LineMarkerProviderDescriptor() {
             if (p.outlets.isNotEmpty()) {
                 sb.append("<br/><br/><b>Auto-bound LuaOutlets (").append(p.outletCount).append("):</b>")
                 sb.append("<table cellpadding='1' cellspacing='0' style='margin-top:2px;'>")
-                val shown = p.outlets.take(10)
+                val shown = p.outlets.take(24)
                 for (o in shown) {
                     val shortType = o.componentType.substringAfterLast('.')
                     sb.append("<tr><td><code>").append(esc(o.name))
@@ -333,7 +340,7 @@ class LuaUnityGutterLineMarkerProvider : LineMarkerProviderDescriptor() {
                 sb.append("<br/>LuaOutlet (").append(p.outletCount).append("): ")
                     .append(esc(p.sampleOutlets.joinToString(", "))).append(more)
             }
-            sb.append("<br/><span style='color:gray;font-size:90%;'>Click to open Prefab</span>")
+            sb.append("<br/><span style='color:gray;font-size:90%;'>Click gutter icon to open Unity Prefab Inspector (All Outlets &amp; UI Hierarchy)</span>")
         } else {
             val totalOutlets = prefabs.maxOfOrNull { it.outletCount } ?: 0
             sb.append("<b>").append(esc(className)).append("</b> ⇄ <b>")
@@ -348,7 +355,7 @@ class LuaUnityGutterLineMarkerProvider : LineMarkerProviderDescriptor() {
                 sb.append("</li>")
             }
             sb.append("</ul>")
-            sb.append("<span style='color:gray;font-size:90%;'>Click to choose Prefab</span>")
+            sb.append("<span style='color:gray;font-size:90%;'>Click gutter icon to open Unity Prefab Inspector</span>")
         }
         sb.append("</body></html>")
         return sb.toString()

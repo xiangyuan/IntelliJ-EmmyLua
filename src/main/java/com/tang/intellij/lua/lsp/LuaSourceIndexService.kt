@@ -318,17 +318,24 @@ class LuaSourceIndexService(private val project: Project) {
         return null
     }
 
-    fun resolveToPsiElement(loc: IndexedSourceLocation): PsiElement? {
+    fun resolveNioPath(relOrAbsFile: String): Path? {
+        if (relOrAbsFile.isBlank()) return null
+        val targetPath = Paths.get(relOrAbsFile)
+        if (targetPath.isAbsolute) return targetPath.normalize()
         val basePath = project.basePath ?: return null
-        val targetPath = Paths.get(loc.file)
-        val fullPath: Path = if (targetPath.isAbsolute) {
-            targetPath.normalize()
-        } else {
-            Paths.get(basePath).resolve(targetPath).normalize()
-        }
+        return Paths.get(basePath).resolve(targetPath).normalize()
+    }
+
+    fun resolveToPsiElement(loc: IndexedSourceLocation): PsiElement? {
+        val fullPath = resolveNioPath(loc.file) ?: return null
         val lfs = LocalFileSystem.getInstance()
         val vf = lfs.findFileByNioFile(fullPath)
             ?: lfs.findFileByPath(fullPath.toString().replace('\\', '/'))
+            ?: if (!com.intellij.openapi.application.ApplicationManager.getApplication().isReadAccessAllowed) {
+                lfs.refreshAndFindFileByNioFile(fullPath)
+            } else {
+                null
+            }
             ?: return null
         return resolveVirtualFilePosition(vf, (loc.line - 1).coerceAtLeast(0), 0)
     }

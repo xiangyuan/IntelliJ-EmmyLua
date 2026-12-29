@@ -89,7 +89,8 @@ private data class StatusMenuItem(
     val title: String,
     val icon: Icon? = null,
     val selectable: Boolean = true,
-    val prefabLink: PrefabClassLinkData? = null
+    val prefabClassName: String? = null,
+    val prefabLinks: List<PrefabClassLinkData> = emptyList()
 )
 
 private class LuaLspStatusBarWidget(private val project: Project) :
@@ -236,21 +237,26 @@ private class LuaLspStatusBarWidget(private val project: Project) :
         }
         items.add(StatusMenuItem("status", statusHeader, icon = LuaIcons.FILE, selectable = false))
 
-        // Direct 1-click jump to active Lua file's bound Unity Prefab(s)!
+        // Direct 1-click interactive Unity Prefab Inspector for active Lua UI class!
         val activePrefabs = currentActivePrefabs()
         for ((cls, links) in activePrefabs) {
-            for (link in links.take(3)) {
-                val outletSuffix = if (link.outletCount > 0) " (${link.outletCount} outlets)" else ""
-                items.add(
-                    StatusMenuItem(
-                        id = "open_prefab",
-                        title = "Open Bound Prefab: ${link.prefabName}.prefab$outletSuffix  [$cls]",
-                        icon = LuaIcons.UNITY_PREFAB,
-                        selectable = true,
-                        prefabLink = link
-                    )
-                )
+            val first = links.firstOrNull() ?: continue
+            val outletSuffix = if (first.outletCount > 0) " (${first.outletCount} outlets)" else ""
+            val title = if (links.size == 1) {
+                "Inspect Unity Prefab: ${first.prefabName}.prefab$outletSuffix  [$cls]"
+            } else {
+                "Inspect Unity Prefabs (${links.size} bound)  [$cls]"
             }
+            items.add(
+                StatusMenuItem(
+                    id = "open_prefab",
+                    title = title,
+                    icon = LuaIcons.UNITY_PREFAB,
+                    selectable = true,
+                    prefabClassName = cls,
+                    prefabLinks = links
+                )
+            )
         }
 
         items.add(StatusMenuItem("sync", "Sync Workspace Metadata Now"))
@@ -279,13 +285,16 @@ private class LuaLspStatusBarWidget(private val project: Project) :
         if (project.isDisposed) return
         when (item.id) {
             "open_prefab" -> {
-                val link = item.prefabLink ?: return
-                val sourceIndex = LuaSourceIndexService.getInstance(project)
-                LuaUnityGutterLineMarkerProvider.openLocation(
-                    project,
-                    sourceIndex,
-                    IndexedSourceLocation(link.file, link.line, "prefab_outlet")
-                )
+                if (item.prefabLinks.isEmpty()) return
+                ApplicationManager.getApplication().invokeLater {
+                    if (!project.isDisposed) {
+                        LuaUnityPrefabInspectorPopup.show(
+                            project = project,
+                            className = item.prefabClassName.orEmpty(),
+                            prefabs = item.prefabLinks
+                        )
+                    }
+                }
             }
             "sync" -> {
                 ProgressManager.getInstance().run(object : Task.Backgroundable(

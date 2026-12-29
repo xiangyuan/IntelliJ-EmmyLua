@@ -63,6 +63,23 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
 
                     val strLoc = sourceIndex.resolveStringTarget(callKey, strVal)
                     if (strLoc != null) {
+                        if (strLoc.file.endsWith(".prefab", ignoreCase = true)) {
+                            val prefabName = strLoc.file.substringAfterLast('/').removeSuffix(".prefab")
+                            return arrayOf(
+                                LuaPrefabOutletNavElement(
+                                    contextElement = sourceElement,
+                                    className = prefabName,
+                                    outletName = strVal.substringAfterLast('/'),
+                                    prefabs = listOf(
+                                        PrefabClassLinkData(
+                                            file = strLoc.file,
+                                            line = strLoc.line,
+                                            prefabName = prefabName
+                                        )
+                                    )
+                                )
+                            )
+                        }
                         sourceIndex.resolveToPsiElement(strLoc)?.let { return arrayOf(it) }
                     }
                 }
@@ -108,6 +125,33 @@ class LuaCrossLangGotoHandler : GotoDeclarationHandler {
                 for (target in lspTargets) {
                     if (sourceIndex.isGeneratedStubFile(target.file)) {
                         val realLoc = sourceIndex.extractEmmySourceMarker(target.file, target.zeroBasedLine)
+                        if (realLoc != null && realLoc.file.endsWith(".prefab", ignoreCase = true)) {
+                            // Never dump raw unreadable Unity `.prefab` YAML into the Lua IDE!
+                            // Instead, open the interactive Unity Prefab Inspector focused on this outlet.
+                            val bound = sourceIndex.getBoundPrefabsForFile(vFile)
+                            val prefabsForClass = bound.flatMap { it.second }.ifEmpty {
+                                listOf(
+                                    PrefabClassLinkData(
+                                        file = realLoc.file,
+                                        line = realLoc.line,
+                                        prefabName = realLoc.file.substringAfterLast('/').removeSuffix(".prefab")
+                                    )
+                                )
+                            }
+                            val clsName = bound.firstOrNull()?.first
+                                ?: vFile.name.removeSuffix(".lua.txt").removeSuffix(".lua")
+                            val outletName = sourceElement.text?.trim().orEmpty()
+                            allSelfDefinition = false
+                            resolvedElements.add(
+                                LuaPrefabOutletNavElement(
+                                    contextElement = sourceElement,
+                                    className = clsName,
+                                    outletName = outletName,
+                                    prefabs = prefabsForClass
+                                )
+                            )
+                            continue
+                        }
                         val realElem = realLoc?.let { sourceIndex.resolveToPsiElement(it) }
                         if (realElem != null) {
                             val realFile = realElem.containingFile?.virtualFile

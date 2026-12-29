@@ -53,20 +53,33 @@ class OpenBoundUnityPrefabIntention : BaseIntentionAction() {
         if (!nearClassDecl) return false
 
         dynamicText = if (links.size == 1) {
-            "Unity: Open bound Prefab (${links[0].prefabName}.prefab)"
+            "Unity: Inspect bound Prefab (${links[0].prefabName}.prefab — Outlets & Hierarchy)"
         } else {
-            "Unity: Open bound Prefab (${links.size} prefabs)..."
+            "Unity: Inspect bound Prefabs (${links.size} prefabs)..."
         }
         return true
     }
 
     override fun invoke(project: Project, editor: Editor?, psiFile: PsiFile?) {
         val vf = psiFile?.virtualFile ?: return
-        val links = LuaSourceIndexService.getInstance(project)
-            .getBoundPrefabsForFile(vf)
-            .flatMap { it.second }
+        val bound = LuaSourceIndexService.getInstance(project).getBoundPrefabsForFile(vf)
+        val first = bound.firstOrNull() ?: return
+        val links = bound.flatMap { it.second }
         if (links.isEmpty()) return
-        LuaUnityGutterLineMarkerProvider.navigateToPrefabs(project, links, null)
+
+        val focusOutlet = if (editor != null) {
+            val elem = psiFile.findElementAt(editor.caretModel.offset.coerceIn(0, psiFile.textLength))
+            val idx = elem?.let { PsiTreeUtil.getParentOfType(it, LuaIndexExpr::class.java, false) }
+            if (idx != null && idx.prefixExpr.text.trim() == "self") idx.name else null
+        } else {
+            null
+        }
+        LuaUnityPrefabInspectorPopup.show(
+            project = project,
+            className = first.first,
+            prefabs = links,
+            initialFocusOutlet = focusOutlet
+        )
     }
 }
 
