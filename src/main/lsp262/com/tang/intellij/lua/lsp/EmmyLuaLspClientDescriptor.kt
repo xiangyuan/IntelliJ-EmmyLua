@@ -2,15 +2,25 @@ package com.tang.intellij.lua.lsp
 
 import com.intellij.execution.ExecutionException
 import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.openapi.project.BaseProjectDirectories.Companion.getBaseDirectories
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.platform.lsp.api.ProjectWideLspClientDescriptor
+import com.intellij.platform.lsp.api.LspClientDescriptor
 import com.intellij.platform.lsp.api.customization.LspCustomization
 import org.eclipse.lsp4j.ConfigurationItem
 import java.nio.charset.StandardCharsets
 
+/**
+ * Explicitly scopes `emmy_luals` workspace roots to `project.basePath` rather than relying on
+ * `ProjectWideLspClientDescriptor` (`BaseProjectDirectories.getBaseDirectories(project)`).
+ *
+ * Why: In JetBrains Rider C# Unity `.sln` projects, `BaseProjectDirectories` can include an
+ * enclosing parent folder (e.g. `/Users/<user>/Develop` instead of `/Users/<user>/Develop/gio`),
+ * causing `emmy_luals` to index tens of thousands of unrelated Lua files across sibling repos!
+ */
 class EmmyLuaLspClientDescriptor(project: Project) :
-    ProjectWideLspClientDescriptor(project, "EmmyLua Rust LS") {
+    LspClientDescriptor(project, "EmmyLua Rust LS", *resolveScopedWorkspaceRoots(project)) {
 
     override fun isSupportedFile(file: VirtualFile): Boolean {
         return LuaAnalysisEngineMode.isLspActive(project) &&
@@ -54,4 +64,17 @@ class EmmyLuaLspClientDescriptor(project: Project) :
     }
 
     override val lspCustomization: LspCustomization = createEmmyLuaLspCustomization(project)
+
+    companion object {
+        private fun resolveScopedWorkspaceRoots(project: Project): Array<VirtualFile> {
+            val basePath = project.basePath
+            if (!basePath.isNullOrBlank()) {
+                val baseVf = LocalFileSystem.getInstance().findFileByPath(basePath.replace('\\', '/'))
+                if (baseVf != null && baseVf.isDirectory) {
+                    return arrayOf(baseVf)
+                }
+            }
+            return project.getBaseDirectories().toTypedArray()
+        }
+    }
 }

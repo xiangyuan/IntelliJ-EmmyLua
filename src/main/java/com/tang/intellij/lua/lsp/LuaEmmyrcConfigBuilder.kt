@@ -84,7 +84,7 @@ object LuaEmmyrcConfigBuilder {
 
         val ignoreDirs = linkedSetOf(
             ".git", ".idea", ".vscode", ".agents", ".aibridge", ".claude", ".codex", ".local",
-            "node_modules"
+            "node_modules", "worktrees"
         )
         if (workspaceIsUnityRoot) {
             ignoreDirs.addAll(
@@ -95,6 +95,20 @@ object LuaEmmyrcConfigBuilder {
                 )
             )
         }
+        if (projectBasePath != null) {
+            ignoreDirs.addAll(discoverBulkArchiveIgnoreDirs(projectBasePath, ignoreDirs))
+        }
+
+        val ignoreGlobs = listOf(
+            "**/.git/**",
+            "**/.agents/**",
+            "**/.aibridge/**",
+            "**/.claude/**",
+            "**/.codex/**",
+            "**/.idea/**",
+            "**/node_modules/**",
+            "**/worktrees/**"
+        )
 
         val globals = linkedSetOf<String>()
         if (detection?.isUnityProject == true || detection?.hasXlua == true) {
@@ -112,6 +126,7 @@ object LuaEmmyrcConfigBuilder {
 
         val workspaceMap = linkedMapOf<String, Any>(
             "ignoreDir" to ignoreDirs.toList(),
+            "ignoreGlobs" to ignoreGlobs,
             "library" to libraries.toList()
         )
 
@@ -171,5 +186,81 @@ object LuaEmmyrcConfigBuilder {
             LuaLanguageLevel.LUA53 -> "Lua5.3"
             LuaLanguageLevel.LUA54 -> "Lua5.4"
         }
+    }
+
+    /**
+     * Fast (< 2ms) 2-level directory inspection detecting bulk content-hashed snapshot/cache
+     * folders (e.g. `Product/BoardRules/board_rules_v2-<sha256>/...` containing 10,000+ generated
+     * Lua data rows) so `emmy_luals` never hangs indexing generated data archives in Unity roots.
+     */
+    internal fun discoverBulkArchiveIgnoreDirs(
+        projectBasePath: String,
+        alreadyIgnored: Set<String>
+    ): List<String> {
+        val root = Paths.get(projectBasePath)
+        if (!Files.isDirectory(root)) return emptyList()
+        val found = linkedSetOf<String>()
+        try {
+            Files.list(root).use { level1 ->
+                level1.filter { Files.isDirectory(it) }.forEach { dir1 ->
+                    val name1 = dir1.fileName?.toString().orEmpty()
+                    if (name1.isEmpty() || name1.startsWith(".") || name1 in alreadyIgnored) return@forEach
+                    if (isContentHashArchiveDirName(name1)) {
+                        found.add(name1)
+                        return@forEach
+                    }
+                    // Inspect 2nd level (e.g. `Product/BoardRules`)
+                    try {
+                        Files.list(dir1).use { level2 ->
+                            level2.filter { Files.isDirectory(it) }.forEach { dir2 ->
+                                val name2 = dir2.fileName?.toString().orEmpty()
+                                if (name2.isEmpty() || name2.startsWith(".") || name2 in alreadyIgnored) return@forEach
+                                val rel2 = "$name1/$name2"
+                                if (isContentHashArchiveDirName(name2) || hasContentHashChildDir(dir2)) {
+                                    found.add(rel2)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return found.toList()
+    }
+
+    private fun hasContentHashChildDir(dir: java.nio.file.Path): Boolean {
+        return try {
+            Files.list(dir).use { children ->
+                var checked = 0
+                val iter = children.iterator()
+                while (iter.hasNext() && checked < 12) {
+                    val child = iter.next()
+                    checked++
+                    if (Files.isDirectory(child)) {
+                        val cname = child.fileName?.toString().orEmpty()
+                        if (isContentHashArchiveDirName(cname)) {
+                            return true
+                        }
+                    }
+                }
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Matches content-addressed archive/snapshot folders like `board_rules_v2-23d85d9d94bddf4d...`
+     * (name containing `-` or `_` followed by >= 16 hex chars).
+     */
+    private fun isContentHashArchiveDirName(name: String): Boolean {
+        val sepIdx = maxOf(name.lastIndexOf('-'), name.lastIndexOf('_'))
+        if (sepIdx <= 0) return false
+        val suffix = name.substring(sepIdx + 1)
+        if (suffix.length < 16) return false
+        return suffix.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
     }
 }
