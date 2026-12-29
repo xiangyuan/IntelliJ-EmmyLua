@@ -42,6 +42,18 @@ interface LuaLspLifecycleBridge {
         zeroBasedCharacter: Int
     ): List<LspTargetLocation> = emptyList()
 
+    fun resolveHoverViaLsp(
+        project: Project,
+        file: VirtualFile,
+        zeroBasedLine: Int,
+        zeroBasedCharacter: Int
+    ): String? = null
+
+    fun resolveWorkspaceSymbolViaLsp(
+        project: Project,
+        query: String
+    ): List<LspTargetLocation> = emptyList()
+
     fun findReferencesViaLsp(
         project: Project,
         file: VirtualFile,

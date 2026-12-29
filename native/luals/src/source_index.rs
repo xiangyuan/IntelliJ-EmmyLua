@@ -52,13 +52,35 @@ impl SourceLocation {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PrefabOutletPreview {
+    pub name: String,
+    pub component_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PrefabClassLink {
     pub file: String,
     pub line: usize,
     pub prefab_name: String,
     pub outlet_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_type: Option<String>,
     #[serde(default)]
     pub sample_outlets: Vec<String>,
+    #[serde(default)]
+    pub outlets: Vec<PrefabOutletPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CsCallbackSite {
+    pub file: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs_class: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -92,6 +114,19 @@ pub struct SourceIndex {
     /// Lua UI class name -> bound Unity Prefab(s) & LuaOutlet summaries (for editor gutter icons)
     #[serde(default)]
     pub class_prefabs: BTreeMap<String, Vec<PrefabClassLink>>,
+
+    /// Lua class name -> direct base class name(s) (both `Class("Sub", Base)` and `---@class Sub : Base`)
+    #[serde(default)]
+    pub class_supers: BTreeMap<String, Vec<String>>,
+
+    /// Lua base class name -> direct subclass name(s) (for subclass & method override gutter icons)
+    #[serde(default)]
+    pub class_subclasses: BTreeMap<String, Vec<String>>,
+
+    /// Lua callback method name (e.g. `OnInitialize`, `OnShow`, `OnFinalize`, `RunEverySecond`)
+    /// -> C# call sites invoking it via xLua `Get<LuaFunction>(...)` / `GetLuaFunction(...)`
+    #[serde(default)]
+    pub cs_lua_callbacks: BTreeMap<String, Vec<CsCallbackSite>>,
 }
 
 impl SourceIndex {
@@ -142,11 +177,43 @@ impl SourceIndex {
     pub fn register_class_prefab(&mut self, class_name: impl Into<String>, link: PrefabClassLink) {
         let entry = self.class_prefabs.entry(class_name.into()).or_default();
         if let Some(existing) = entry.iter_mut().find(|e| e.file == link.file) {
-            if link.outlet_count > existing.outlet_count {
+            if link.outlet_count >= existing.outlet_count {
                 *existing = link;
             }
         } else if entry.len() < 12 {
             entry.push(link);
+        }
+    }
+
+    pub fn register_class_inheritance(
+        &mut self,
+        sub_class: impl Into<String>,
+        super_class: impl Into<String>,
+    ) {
+        let sub = sub_class.into();
+        let sup = super_class.into();
+        if sub.is_empty() || sup.is_empty() || sub == sup {
+            return;
+        }
+        let supers = self.class_supers.entry(sub.clone()).or_default();
+        if !supers.contains(&sup) {
+            supers.push(sup.clone());
+        }
+        let subs = self.class_subclasses.entry(sup).or_default();
+        if !subs.contains(&sub) {
+            subs.push(sub);
+            subs.sort();
+        }
+    }
+
+    pub fn register_cs_callback(&mut self, method_name: impl Into<String>, site: CsCallbackSite) {
+        let name = method_name.into();
+        if name.is_empty() {
+            return;
+        }
+        let entry = self.cs_lua_callbacks.entry(name).or_default();
+        if !entry.iter().any(|e| e.file == site.file && e.line == site.line) && entry.len() < 16 {
+            entry.push(site);
         }
     }
 
@@ -171,6 +238,21 @@ impl SourceIndex {
         for (cls, links) in &other.class_prefabs {
             for link in links {
                 self.register_class_prefab(cls.clone(), link.clone());
+            }
+        }
+        for (sub, supers) in &other.class_supers {
+            for sup in supers {
+                self.register_class_inheritance(sub.clone(), sup.clone());
+            }
+        }
+        for (sup, subs) in &other.class_subclasses {
+            for sub in subs {
+                self.register_class_inheritance(sub.clone(), sup.clone());
+            }
+        }
+        for (method_name, sites) in &other.cs_lua_callbacks {
+            for site in sites {
+                self.register_cs_callback(method_name.clone(), site.clone());
             }
         }
     }

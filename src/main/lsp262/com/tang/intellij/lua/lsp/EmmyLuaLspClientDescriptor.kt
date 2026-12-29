@@ -39,6 +39,7 @@ class EmmyLuaLspClientDescriptor(project: Project) :
         project.basePath?.let { basePath ->
             cmd.withWorkDirectory(basePath)
         }
+        LuaLspStatusBarWidgetFactory.scheduleRefresh(project)
         return cmd
     }
 

@@ -36,6 +36,8 @@ public class LuaIcons {
     public static final Icon FILE = getIcon("/icons/lua.png");
     public static final Icon CSHARP = getIcon("/icons/csharp.png");
     public static final Icon CPP = getIcon("/icons/cpp.png");
+    public static final Icon UNITY_PREFAB = getIcon("/icons/unity_prefab.svg");
+    public static final Icon CSHARP_BRIDGE = getIcon("/icons/csharp_bridge.svg");
     public static final Icon CLASS = AllIcons.Nodes.Class;
     public static final Icon Alias = AllIcons.Nodes.AbstractClass;
     public static final Icon CLASS_FIELD = AllIcons.Nodes.Field;

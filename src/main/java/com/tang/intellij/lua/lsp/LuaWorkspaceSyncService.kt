@@ -2,6 +2,7 @@ package com.tang.intellij.lua.lsp
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.notification.NotificationGroupManager
@@ -318,6 +319,12 @@ class LuaWorkspaceSyncService(private val project: Project) : Disposable {
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(genPath)?.refresh(true, true)
                 if ((restartLspOnChange || emmyrcWritten) && LuaAnalysisEngineMode.isLspActive(project)) {
                     LuaLspLifecycleBridge.instance.restart(project)
+                }
+            }
+            // Refresh open editors' gutter icons (Unity Prefab / C# Bridge / OOP hierarchy) immediately!
+            ApplicationManager.getApplication().invokeLater {
+                if (!project.isDisposed) {
+                    DaemonCodeAnalyzer.getInstance(project).restart()
                 }
             }
 

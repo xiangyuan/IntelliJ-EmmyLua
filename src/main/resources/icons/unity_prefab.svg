@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <polygon points="8,1.5 14,4.8 8,8.1 2,4.8" fill="#4BA3FF"/>
+  <polygon points="2,4.8 8,8.1 8,14.5 2,11.2" fill="#2575D6"/>
+  <polygon points="14,4.8 14,11.2 8,14.5 8,8.1" fill="#1A59AD"/>
+  <polyline points="8,1.5 14,4.8 14,11.2 8,14.5 2,11.2 2,4.8 8,1.5" fill="none" stroke="#14448A" stroke-width="0.9" stroke-linejoin="round"/>
+  <line x1="8" y1="8.1" x2="8" y2="14.5" stroke="#B7DCFF" stroke-width="0.7" opacity="0.85"/>
+  <line x1="2" y1="4.8" x2="8" y2="8.1" stroke="#B7DCFF" stroke-width="0.7" opacity="0.85"/>
+  <line x1="14" y1="4.8" x2="8" y2="8.1" stroke="#B7DCFF" stroke-width="0.7" opacity="0.85"/>
+</svg>

@@ -1831,3 +1831,163 @@ return UpdaterService
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn indexes_lua_inheritance_graph_cs_lua_callbacks_and_rich_prefab_outlets() {
+    let root = make_temp_dir("ide_gutter_graph");
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(root.join("Assets/Scripts/UI")).unwrap();
+    fs::create_dir_all(root.join("Assets/Prefabs")).unwrap();
+    fs::create_dir_all(root.join("Product/Lua/Game")).unwrap();
+
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 2022.3.50f1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Scripts/UI/UILuaDialog.cs"),
+        r#"using XLua;
+namespace Engine.UI
+{
+    public class UILuaDialog
+    {
+        public void Setup(LuaTable mluaTable)
+        {
+            var luaAwake = mluaTable.Get<LuaFunction>("Awake");
+            var luaInit = mluaTable.Get<LuaFunction>("OnInitialize");
+            var luaFin = mluaTable.Get<LuaFunction>("OnFinalize");
+            var luaSec = mluaTable.Get<System.Action<int>>("RunEverySecond");
+            var ctor = mluaTable.Get<LuaFunction>("New");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Scripts/UI/UILuaDialog.cs.meta"),
+        "fileFormatVersion: 2\nguid: 11112222333344445555666677778888\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Prefabs/ShopDialog.prefab"),
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Name: ShopDialog
+--- !u!114 &101
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: 11112222333344445555666677778888, type: 3}
+  UILuaPath: Game.ShopDialog
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  outletInfos:
+  - Name: BuyBtn
+    ComponentType: UnityEngine.UI.Button
+  - Name: PriceTxt
+    ComponentType: CustomText
+"#,
+    )
+    .unwrap();
+
+    let lua_root = root.join("Product/Lua");
+    fs::write(
+        lua_root.join("Game/BaseDialog.lua"),
+        r#"---@class BaseDialog
+local BaseDialog = Class("BaseDialog")
+
+function BaseDialog:OnShow()
+end
+
+function BaseDialog:Refresh()
+end
+
+return BaseDialog
+"#,
+    )
+    .unwrap();
+    fs::write(
+        lua_root.join("Game/ShopDialog.lua"),
+        r#"local BaseDialog = import("Game.BaseDialog")
+
+---@class ShopDialog : BaseDialog
+local ShopDialog = Class("ShopDialog", BaseDialog)
+
+function ShopDialog:OnInitialize()
+end
+
+function ShopDialog:OnShow()
+end
+
+function ShopDialog:OnFinalize()
+end
+
+function ShopDialog:RunEverySecond()
+end
+
+return ShopDialog
+"#,
+    )
+    .unwrap();
+
+    let out_dir = lua_root.join(".emmy").join("generated");
+    sync_workspace_metadata(&lua_root, &out_dir, &OopSynthConfig::default(), false, false).unwrap();
+
+    let idx: SourceIndex =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("source_index.json")).unwrap())
+            .unwrap();
+
+    // 1. Class inheritance graph indexed both directions
+    let supers = idx.class_supers.get("ShopDialog").expect("ShopDialog supers");
+    assert!(supers.iter().any(|s| s == "BaseDialog"));
+    let subs = idx
+        .class_subclasses
+        .get("BaseDialog")
+        .expect("BaseDialog subclasses");
+    assert!(subs.iter().any(|s| s == "ShopDialog"));
+
+    // 2. C# -> Lua callbacks indexed (and generic `New` excluded!)
+    for cb in ["Awake", "OnInitialize", "OnFinalize", "RunEverySecond"] {
+        let sites = idx
+            .cs_lua_callbacks
+            .get(cb)
+            .unwrap_or_else(|| panic!("expected C# callback for {}", cb));
+        assert!(
+            sites.iter().any(|s| s.file.ends_with("UILuaDialog.cs") && s.cs_class.as_deref() == Some("UILuaDialog")),
+            "unexpected callback sites for {}: {:?}",
+            cb,
+            sites
+        );
+    }
+    assert!(
+        !idx.cs_lua_callbacks.contains_key("New"),
+        "generic `New` must not pollute C# callback gutter icons"
+    );
+
+    // 3. Rich Prefab outlets preview populated
+    let links = idx.class_prefabs.get("ShopDialog").expect("ShopDialog prefab link");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].outlet_count, 2);
+    assert!(
+        links[0]
+            .outlets
+            .iter()
+            .any(|o| o.name == "BuyBtn" && o.component_type == "UnityEngine.UI.Button"),
+        "expected BuyBtn outlet preview: {:?}",
+        links[0].outlets
+    );
+    assert!(
+        links[0]
+            .outlets
+            .iter()
+            .any(|o| o.name == "PriceTxt" && o.component_type == "CustomText"),
+        "expected PriceTxt outlet preview: {:?}",
+        links[0].outlets
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

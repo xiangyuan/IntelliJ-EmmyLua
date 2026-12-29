@@ -22,12 +22,26 @@ data class IndexedSourceLocation(
     val owner: String? = null
 )
 
+data class PrefabOutletPreviewData(
+    val name: String = "",
+    val componentType: String = ""
+)
+
 data class PrefabClassLinkData(
     val file: String = "",
     val line: Int = 1,
     val prefabName: String = "",
     val outletCount: Int = 0,
-    val sampleOutlets: List<String> = emptyList()
+    val controllerType: String? = null,
+    val sampleOutlets: List<String> = emptyList(),
+    val outlets: List<PrefabOutletPreviewData> = emptyList()
+)
+
+data class CsCallbackSiteData(
+    val file: String = "",
+    val line: Int = 1,
+    val csClass: String? = null,
+    val snippet: String = ""
 )
 
 data class SourceIndexData(
@@ -41,7 +55,13 @@ data class SourceIndexData(
     @SerializedName("classMembers")
     val classMembers: Map<String, List<String>> = emptyMap(),
     @SerializedName("classPrefabs")
-    val classPrefabs: Map<String, List<PrefabClassLinkData>> = emptyMap()
+    val classPrefabs: Map<String, List<PrefabClassLinkData>> = emptyMap(),
+    @SerializedName("classSupers")
+    val classSupers: Map<String, List<String>> = emptyMap(),
+    @SerializedName("classSubclasses")
+    val classSubclasses: Map<String, List<String>> = emptyMap(),
+    @SerializedName("csLuaCallbacks")
+    val csLuaCallbacks: Map<String, List<CsCallbackSiteData>> = emptyMap()
 )
 
 @Service(Service.Level.PROJECT)
@@ -124,6 +144,132 @@ class LuaSourceIndexService(private val project: Project) {
     fun getBoundPrefabs(className: String?): List<PrefabClassLinkData> {
         if (className.isNullOrBlank()) return emptyList()
         return getIndex().classPrefabs[className].orEmpty()
+    }
+
+    fun getBoundPrefabsForFile(file: VirtualFile?): List<Pair<String, List<PrefabClassLinkData>>> {
+        if (file == null) return emptyList()
+        val rel = toRelativePosixPath(file) ?: return emptyList()
+        val idx = getIndex()
+        val result = mutableListOf<Pair<String, List<PrefabClassLinkData>>>()
+        for ((cls, links) in idx.classPrefabs) {
+            if (links.isEmpty()) continue
+            val loc = idx.symbols[cls]
+            if (loc != null && loc.file.equals(rel, ignoreCase = com.intellij.openapi.util.SystemInfo.isWindows)) {
+                result.add(cls to links)
+            }
+        }
+        if (result.isEmpty()) {
+            // Fallback: match by file stem (e.g. `GameStartInit.lua` -> `GameStartInit`)
+            val stem = file.name.removeSuffix(".lua.txt").removeSuffix(".lua")
+            val links = idx.classPrefabs[stem]
+            if (!links.isNullOrEmpty()) {
+                result.add(stem to links)
+            }
+        }
+        return result
+    }
+
+    fun getCsCallbackSites(methodName: String?): List<CsCallbackSiteData> {
+        if (methodName.isNullOrBlank()) return emptyList()
+        return getIndex().csLuaCallbacks[methodName].orEmpty()
+    }
+
+    fun getDirectSupers(className: String?): List<String> {
+        if (className.isNullOrBlank()) return emptyList()
+        return getIndex().classSupers[className].orEmpty()
+    }
+
+    fun getAllSubclasses(className: String?, maxCount: Int = 64): List<Pair<String, IndexedSourceLocation>> {
+        if (className.isNullOrBlank()) return emptyList()
+        val idx = getIndex()
+        val direct = idx.classSubclasses[className].orEmpty()
+        if (direct.isEmpty()) return emptyList()
+
+        val visited = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        visited.add(className)
+        for (sub in direct) {
+            if (visited.add(sub)) queue.add(sub)
+        }
+        val result = mutableListOf<Pair<String, IndexedSourceLocation>>()
+        while (queue.isNotEmpty() && result.size < maxCount) {
+            val cur = queue.removeFirst()
+            idx.symbols[cur]?.let { result.add(cur to it) }
+            for (next in idx.classSubclasses[cur].orEmpty()) {
+                if (visited.add(next)) queue.add(next)
+            }
+        }
+        return result
+    }
+
+    fun findSuperMethodOverrides(
+        className: String?,
+        methodName: String?
+    ): List<Pair<String, IndexedSourceLocation>> {
+        if (className.isNullOrBlank() || methodName.isNullOrBlank()) return emptyList()
+        val idx = getIndex()
+        val directSupers = idx.classSupers[className].orEmpty()
+        if (directSupers.isEmpty()) return emptyList()
+
+        val visited = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        visited.add(className)
+        for (sup in directSupers) {
+            if (visited.add(sup)) queue.add(sup)
+        }
+        val found = mutableListOf<Pair<String, IndexedSourceLocation>>()
+        while (queue.isNotEmpty() && found.size < 8) {
+            val sup = queue.removeFirst()
+            val loc = idx.symbols["$sup:$methodName"] ?: idx.symbols["$sup.$methodName"]
+            if (loc != null) {
+                found.add(sup to loc)
+            }
+            for (parentSup in idx.classSupers[sup].orEmpty()) {
+                if (visited.add(parentSup)) queue.add(parentSup)
+            }
+        }
+        return found
+    }
+
+    fun findOverridingSubclassMethods(
+        className: String?,
+        methodName: String?,
+        maxCount: Int = 48
+    ): List<Pair<String, IndexedSourceLocation>> {
+        if (className.isNullOrBlank() || methodName.isNullOrBlank()) return emptyList()
+        val idx = getIndex()
+        val directSubs = idx.classSubclasses[className].orEmpty()
+        if (directSubs.isEmpty()) return emptyList()
+
+        val visited = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        visited.add(className)
+        for (sub in directSubs) {
+            if (visited.add(sub)) queue.add(sub)
+        }
+        val found = mutableListOf<Pair<String, IndexedSourceLocation>>()
+        while (queue.isNotEmpty() && found.size < maxCount) {
+            val sub = queue.removeFirst()
+            val loc = idx.symbols["$sub:$methodName"] ?: idx.symbols["$sub.$methodName"]
+            if (loc != null) {
+                found.add(sub to loc)
+            }
+            for (childSub in idx.classSubclasses[sub].orEmpty()) {
+                if (visited.add(childSub)) queue.add(childSub)
+            }
+        }
+        return found
+    }
+
+    fun toRelativePosixPath(file: VirtualFile): String? {
+        val basePath = project.basePath ?: return null
+        val normFile = file.path.replace('\\', '/')
+        val normBase = basePath.replace('\\', '/').trimEnd('/')
+        return if (normFile.startsWith(normBase, ignoreCase = com.intellij.openapi.util.SystemInfo.isWindows)) {
+            normFile.substring(normBase.length).trimStart('/')
+        } else {
+            null
+        }
     }
 
     fun isGeneratedStubFile(file: VirtualFile?): Boolean {

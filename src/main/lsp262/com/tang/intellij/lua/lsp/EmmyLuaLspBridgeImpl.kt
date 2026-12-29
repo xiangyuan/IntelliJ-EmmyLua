@@ -9,10 +9,12 @@ import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.LspServerState
 import org.eclipse.lsp4j.DefinitionParams
+import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
 import org.eclipse.lsp4j.TypeDefinitionParams
+import org.eclipse.lsp4j.WorkspaceSymbolParams
 import java.net.URI
 import java.nio.file.Paths
 
@@ -150,6 +152,113 @@ class EmmyLuaLspBridgeImpl : LuaLspLifecycleBridge {
             }
         }
         return results
+    }
+
+    override fun resolveHoverViaLsp(
+        project: Project,
+        file: VirtualFile,
+        zeroBasedLine: Int,
+        zeroBasedCharacter: Int
+    ): String? {
+        if (project.isDisposed) return null
+        val clients = LspClientManager.getInstance(project)
+            .getClients(EmmyLuaLspIntegrationProvider::class.java)
+            .filter { it.state == LspServerState.Running }
+        if (clients.isEmpty()) return null
+
+        for (client in clients) {
+            try {
+                val docId = client.getDocumentIdentifier(file)
+                val params = HoverParams(docId, Position(zeroBasedLine, zeroBasedCharacter))
+                val hover = client.sendRequestSync(2000) { server ->
+                    server.textDocumentService.hover(params)
+                } ?: continue
+
+                val contents = hover.contents ?: continue
+                val text = when {
+                    contents.isRight -> contents.right?.value
+                    contents.isLeft -> contents.left.orEmpty().mapNotNull { item ->
+                        when {
+                            item.isLeft -> item.left
+                            item.isRight -> item.right?.value
+                            else -> null
+                        }
+                    }.joinToString("\n")
+                    else -> null
+                }
+                if (!text.isNullOrBlank()) {
+                    return text
+                }
+            } catch (t: Throwable) {
+                log.debug("LSP hover request failed for ${file.path}:$zeroBasedLine:$zeroBasedCharacter", t)
+            }
+        }
+        return null
+    }
+
+    override fun resolveWorkspaceSymbolViaLsp(
+        project: Project,
+        query: String
+    ): List<LspTargetLocation> {
+        if (project.isDisposed || query.isBlank()) return emptyList()
+        val clients = LspClientManager.getInstance(project)
+            .getClients(EmmyLuaLspIntegrationProvider::class.java)
+            .filter { it.state == LspServerState.Running }
+        if (clients.isEmpty()) return emptyList()
+
+        val exactMatches = mutableListOf<LspTargetLocation>()
+        val suffixMatches = mutableListOf<LspTargetLocation>()
+        val queryShort = query.substringAfterLast('.')
+        for (client in clients) {
+            try {
+                val params = WorkspaceSymbolParams(query)
+                val response = client.sendRequestSync(2000) { server ->
+                    server.workspaceService.symbol(params)
+                } ?: continue
+
+                if (response.isLeft) {
+                    for (sym in response.left.orEmpty()) {
+                        val name = sym.name.orEmpty()
+                        val loc = sym.location ?: continue
+                        val vf = resolveUriToVirtualFile(client, loc.uri) ?: continue
+                        val startPos = loc.range?.start
+                        val target = LspTargetLocation(
+                            file = vf,
+                            zeroBasedLine = startPos?.line ?: 0,
+                            zeroBasedCharacter = startPos?.character ?: 0
+                        )
+                        when {
+                            name == query || name == "CS.$query" || name.removePrefix("CS.") == query ->
+                                exactMatches.add(target)
+                            name == queryShort || name.endsWith(".$queryShort") ->
+                                suffixMatches.add(target)
+                        }
+                    }
+                } else if (response.isRight) {
+                    for (sym in response.right.orEmpty()) {
+                        val name = sym.name.orEmpty()
+                        val locEither = sym.location ?: continue
+                        val uri = if (locEither.isLeft) locEither.left?.uri else locEither.right?.uri
+                        val startPos = if (locEither.isLeft) locEither.left?.range?.start else null
+                        val vf = resolveUriToVirtualFile(client, uri) ?: continue
+                        val target = LspTargetLocation(
+                            file = vf,
+                            zeroBasedLine = startPos?.line ?: 0,
+                            zeroBasedCharacter = startPos?.character ?: 0
+                        )
+                        when {
+                            name == query || name == "CS.$query" || name.removePrefix("CS.") == query ->
+                                exactMatches.add(target)
+                            name == queryShort || name.endsWith(".$queryShort") ->
+                                suffixMatches.add(target)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                log.debug("LSP workspace/symbol request failed for query '$query'", t)
+            }
+        }
+        return if (exactMatches.isNotEmpty()) exactMatches else suffixMatches.take(6)
     }
 
     override fun findReferencesViaLsp(

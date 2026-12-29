@@ -116,7 +116,18 @@ private class LuaLspFindUsagesHandler(element: PsiElement) : FindUsagesHandler(e
             zeroBasedCharacter = col,
             includeDeclaration = !isDeclaration
         )
-        if (refs.isEmpty()) return true
+
+        val methodNameForCsBridge = ReadAction.compute<String?, RuntimeException> {
+            (element as? LuaClassMethodDef)?.name?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val csSites = if (methodNameForCsBridge != null) {
+            com.tang.intellij.lua.lsp.LuaSourceIndexService.getInstance(project)
+                .getCsCallbackSites(methodNameForCsBridge)
+        } else {
+            emptyList()
+        }
+
+        if (refs.isEmpty() && csSites.isEmpty()) return true
 
         return ReadAction.compute<Boolean, RuntimeException> {
             val psiManager = PsiManager.getInstance(project)
@@ -153,6 +164,37 @@ private class LuaLspFindUsagesHandler(element: PsiElement) : FindUsagesHandler(e
                 if (startOffset > endOffset || startOffset < 0 || endOffset > doc.textLength) continue
 
                 if (!processor.process(UsageInfo(psiFile, TextRange(startOffset, endOffset), false))) {
+                    return@compute false
+                }
+            }
+
+            // Also surface Unity C# -> Lua callback callers (`UILuaDialog.cs:260` -> `OnFinalize`)!
+            for (site in csSites) {
+                val csElem = sourceIndex.resolveToPsiElement(
+                    com.tang.intellij.lua.lsp.IndexedSourceLocation(site.file, site.line, "cs_callback")
+                ) ?: continue
+                val csFile = csElem.containingFile ?: continue
+                val csVf = csFile.virtualFile ?: continue
+                val csDoc = docManager.getDocument(csVf) ?: continue
+                if (csDoc.lineCount <= 0) continue
+                val zeroLine = (site.line - 1).coerceIn(0, csDoc.lineCount - 1)
+                val lineStart = csDoc.getLineStartOffset(zeroLine)
+                val lineEnd = csDoc.getLineEndOffset(zeroLine)
+                var rangeStart = lineStart
+                var rangeEnd = lineEnd
+                if (methodNameForCsBridge != null) {
+                    val lineText = csDoc.charsSequence.subSequence(lineStart, lineEnd).toString()
+                    val quotedIdx = lineText.indexOf("\"$methodNameForCsBridge\"")
+                    if (quotedIdx >= 0) {
+                        rangeStart = lineStart + quotedIdx + 1
+                        rangeEnd = rangeStart + methodNameForCsBridge.length
+                    }
+                }
+                if (rangeStart >= rangeEnd) {
+                    rangeStart = lineStart
+                    rangeEnd = (lineStart + 1).coerceAtMost(csDoc.textLength)
+                }
+                if (!processor.process(UsageInfo(csFile, TextRange(rangeStart, rangeEnd), false))) {
                     return@compute false
                 }
             }

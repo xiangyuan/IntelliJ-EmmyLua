@@ -10,7 +10,7 @@ use crate::oop_synth::write_if_changed;
 use crate::project_detect::{
     collect_workspace_lua_files, find_enclosing_unity_root, is_ignored_dir, relative_posix_path,
 };
-use crate::source_index::{SourceIndex, SourceLocation};
+use crate::source_index::{CsCallbackSite, SourceIndex, SourceLocation};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +62,7 @@ struct CsLuaGlobalCollector {
     deferred_const_sets: Vec<DeferredConstGlobalSet>,
     wrappers: Vec<CsGlobalWrapperMethod>,
     add_buildins: BTreeMap<String, SourceLocation>,
+    callbacks: BTreeMap<String, Vec<CsCallbackSite>>,
 }
 
 impl CsLuaGlobalCollector {
@@ -343,6 +344,11 @@ pub fn scan_unity_xlua_with_context(
     for g in cs_globals.dotted_globals.values() {
         source_index.register_symbol(&g.name, g.source_loc.clone());
         cs_source_locations += 1;
+    }
+    for (method_name, sites) in &cs_globals.callbacks {
+        for site in sites {
+            source_index.register_cs_callback(method_name, site.clone());
+        }
     }
     for (bname, bloc) in &cs_globals.add_buildins {
         source_index.register_symbol(bname, bloc.clone());
@@ -2147,6 +2153,146 @@ fn extract_cs_lua_globals_from_line(
                     .add_buildins
                     .entry(mod_name)
                     .or_insert_with(|| SourceLocation::new(rel_path, line_no, "cs_global"));
+            }
+        }
+    }
+
+    // 6. C# -> Lua callback/lifecycle bindings:
+    //    `mluaTable.Get<LuaFunction>("OnInitialize")`,
+    //    `luaTable.Get<Action<int>>("OnShow")`,
+    //    `luaTable.GetInPath<LuaFunction>("OnBackShow")`,
+    //    `LuaModule.GetLuaFunction(table, "Awake")`,
+    //    `CallLuaFunction("OnFinalize")`
+    extract_cs_lua_callbacks_from_line(line, rel_path, line_no, current_type_short, collector);
+}
+
+fn is_generic_non_callback_method(name: &str) -> bool {
+    matches!(
+        name,
+        "New"
+            | "new"
+            | "ctor"
+            | "Bind"
+            | "Get"
+            | "Set"
+            | "ToString"
+            | "Dispose"
+            | "Init"
+            | "Start"
+            | "Update"
+            | "Destroy"
+            | "Open"
+            | "Close"
+            | "Show"
+            | "Hide"
+            | "Reset"
+            | "Clear"
+    ) || name.starts_with("__")
+}
+
+fn is_lua_delegate_generic_arg(raw: &str) -> bool {
+    let t = raw.trim();
+    t == "LuaFunction"
+        || t.ends_with(".LuaFunction")
+        || t == "Action"
+        || t.starts_with("Action<")
+        || t.starts_with("System.Action")
+        || t == "Func"
+        || t.starts_with("Func<")
+        || t.starts_with("System.Func")
+        || t.contains("LuaAction")
+        || t.contains("LuaDelegate")
+}
+
+fn extract_cs_lua_callbacks_from_line(
+    line: &str,
+    rel_path: &str,
+    line_no: usize,
+    current_type_short: Option<&str>,
+    collector: &mut CsLuaGlobalCollector,
+) {
+    let record = |collector: &mut CsLuaGlobalCollector, raw_name: &str| {
+        let method_name = raw_name.rsplit('.').next().unwrap_or(raw_name).trim();
+        if !is_valid_ident(method_name)
+            || method_name.len() < 3
+            || is_generic_non_callback_method(method_name)
+            || is_lua_builtin_or_reserved_global(method_name)
+        {
+            return;
+        }
+        let snippet = if line.len() > 120 {
+            format!("{}...", &line[..117])
+        } else {
+            line.to_string()
+        };
+        let site = CsCallbackSite {
+            file: rel_path.to_string(),
+            line: line_no,
+            cs_class: current_type_short.map(str::to_string),
+            snippet,
+        };
+        let entry = collector.callbacks.entry(method_name.to_string()).or_default();
+        if !entry.iter().any(|e| e.file == site.file && e.line == site.line) && entry.len() < 16 {
+            entry.push(site);
+        }
+    };
+
+    // Pattern A: `.Get<LuaFunction>("OnInitialize")` / `.GetInPath<Action<...>>("OnShow")`
+    for pat in [".Get<", ".GetInPath<"] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = line[search_from..].find(pat) {
+            let pos = search_from + rel_pos;
+            let after_pat = &line[pos + pat.len()..];
+            search_from = pos + pat.len();
+
+            // Find matching `>` respecting nested generics like `Action<int, string>`
+            let mut depth = 1i32;
+            let mut gt_idx = None;
+            for (i, ch) in after_pat.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            gt_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(gt) = gt_idx else { continue };
+            let generic_arg = after_pat[..gt].trim();
+            if !is_lua_delegate_generic_arg(generic_arg) {
+                continue;
+            }
+            let after_gt = after_pat[gt + 1..].trim_start();
+            if let Some((_, args_slice)) = parse_optional_generic_and_call_args(after_gt) {
+                let args = split_top_level_args(args_slice);
+                if let Some(first) = args.first()
+                    && let Some(lit) = parse_cs_string_literal(first.trim())
+                {
+                    record(collector, &lit);
+                }
+            }
+        }
+    }
+
+    // Pattern B: `GetLuaFunction(table, "Awake")` / `CallLuaFunction("OnFinalize")` / `CallLua("OnPause")`
+    for pat in ["GetLuaFunction(", "CallLuaFunction(", "CallLua("] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = line[search_from..].find(pat) {
+            let pos = search_from + rel_pos;
+            let after_name = &line[pos + pat.len() - 1..];
+            search_from = pos + pat.len();
+            if let Some((_, args_slice)) = parse_optional_generic_and_call_args(after_name) {
+                let args = split_top_level_args(args_slice);
+                for arg in &args {
+                    if let Some(lit) = parse_cs_string_literal(arg.trim()) {
+                        record(collector, &lit);
+                        break;
+                    }
+                }
             }
         }
     }

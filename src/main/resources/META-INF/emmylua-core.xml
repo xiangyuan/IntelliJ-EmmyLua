@@ -84,7 +84,9 @@
         <!--codeInsight-->
         <codeInsight.lineMarkerProvider language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaLineMarkerProvider"/>
         <codeInsight.lineMarkerProvider language="Lua" implementationClass="com.tang.intellij.lua.lsp.LuaUnityGutterLineMarkerProvider"/>
-        <statusBarWidgetFactory id="EmmyLua.LspStatusWidget" implementation="com.tang.intellij.lua.lsp.LuaLspStatusBarWidgetFactory"/>
+        <statusBarWidgetFactory id="EmmyLua.LspStatusWidget"
+                                implementation="com.tang.intellij.lua.lsp.LuaLspStatusBarWidgetFactory"
+                                order="before Position"/>
         <codeInsight.parameterNameHints language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaParameterHintsProvider"/>
         <codeInsight.parameterInfo language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.LuaParameterInfoHandler"/>
         <codeInsight.template.postfixTemplateProvider language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.postfix.LuaPostfixTemplateProvider"/>
@@ -237,6 +239,16 @@
             <language>Lua</language>
             <category>Lua</category>
             <className>com.tang.intellij.lua.codeInsight.intention.ComputeConstantValueIntention</className>
+        </intentionAction>
+        <intentionAction>
+            <language>Lua</language>
+            <category>Lua</category>
+            <className>com.tang.intellij.lua.lsp.OpenBoundUnityPrefabIntention</className>
+        </intentionAction>
+        <intentionAction>
+            <language>Lua</language>
+            <category>Lua</category>
+            <className>com.tang.intellij.lua.lsp.CleanRedundantOutletAnnotationsIntention</className>
         </intentionAction>
 
         <lang.inspectionSuppressor language="Lua" implementationClass="com.tang.intellij.lua.codeInsight.inspection.LuaSuppressManager"/>

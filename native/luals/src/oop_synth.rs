@@ -123,6 +123,8 @@ pub struct CachedOopFileFacts {
     pub rel_path: String,
     pub explicit_classes: Vec<(String, usize)>,
     #[serde(default)]
+    pub explicit_class_supers: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub explicit_class_fields: BTreeMap<String, Vec<String>>,
     pub declared_classes: Vec<SynthesizedClass>,
     pub detected_factories: Vec<String>,
@@ -233,6 +235,11 @@ pub fn synthesize_workspace_oop_incremental(
                 .or_default()
                 .extend(fnames.iter().cloned());
         }
+        for (sub_cls, supers) in &facts.explicit_class_supers {
+            for sup in supers {
+                source_index.register_class_inheritance(sub_cls, sup);
+            }
+        }
         for f in &facts.detected_factories {
             detected_factories.insert(f.clone());
         }
@@ -265,11 +272,14 @@ pub fn synthesize_workspace_oop_incremental(
         );
     }
 
-    // Populate SourceIndex with every discovered class, method, and field (including explicit ones)
+    // Populate SourceIndex with every discovered class, inheritance edge, method, and field
     for cls in all_classes.values() {
         let cls_loc = SourceLocation::new(&cls.source_file, cls.source_line, "lua_class")
             .with_owner(&cls.name);
         source_index.register_symbol(&cls.name, cls_loc);
+        if let Some(ref sup) = cls.super_class {
+            source_index.register_class_inheritance(&cls.name, sup);
+        }
 
         let mut owned_members: Vec<String> = Vec::with_capacity(cls.methods.len() + cls.fields.len());
         for (mname, method) in &cls.methods {
@@ -328,26 +338,59 @@ pub fn synthesize_workspace_oop_incremental(
     })
 }
 
-fn extract_explicit_doc_class_fields(content: &str) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if !content.contains("---@class") || !content.contains("---@field") {
-        return out;
+fn extract_explicit_doc_class_fields(
+    content: &str,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
+    let mut fields_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut supers_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !content.contains("---@class") {
+        return (fields_out, supers_out);
     }
     let mut current_class: Option<String> = None;
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("---@class ") {
-            let cls = rest
-                .trim_start()
+            let trimmed_rest = rest.trim_start();
+            let cls = trimmed_rest
                 .split(|c: char| c.is_whitespace() || c == ':' || c == '<')
                 .next()
                 .unwrap_or("")
                 .trim();
-            current_class = if cls.is_empty() {
-                None
+            if !cls.is_empty() {
+                // Extract `---@class Sub : SuperA, SuperB` base class names
+                if let Some(colon_idx) = trimmed_rest.find(':') {
+                    let after_colon = &trimmed_rest[colon_idx + 1..];
+                    // Strip trailing inline description after `@` or `--`
+                    let before_comment = after_colon
+                        .split('@')
+                        .next()
+                        .unwrap_or(after_colon)
+                        .split("--")
+                        .next()
+                        .unwrap_or(after_colon);
+                    for part in before_comment.split(',') {
+                        let sup = part
+                            .trim()
+                            .split(|c: char| c.is_whitespace() || c == '<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if !sup.is_empty()
+                            && sup != cls
+                            && sup.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                            && !matches!(sup, "table" | "any" | "unknown" | "object")
+                        {
+                            let list = supers_out.entry(cls.to_string()).or_default();
+                            if !list.iter().any(|e| e == sup) {
+                                list.push(sup.to_string());
+                            }
+                        }
+                    }
+                }
+                current_class = Some(cls.to_string());
             } else {
-                Some(cls.to_string())
-            };
+                current_class = None;
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("---@field ") {
@@ -361,7 +404,7 @@ fn extract_explicit_doc_class_fields(content: &str) -> BTreeMap<String, Vec<Stri
                 };
                 let fname = raw_name.trim_end_matches('?');
                 if !fname.is_empty() {
-                    let list = out.entry(cls.clone()).or_default();
+                    let list = fields_out.entry(cls.clone()).or_default();
                     if !list.iter().any(|existing| existing == fname) {
                         list.push(fname.to_string());
                     }
@@ -373,7 +416,7 @@ fn extract_explicit_doc_class_fields(content: &str) -> BTreeMap<String, Vec<Stri
             current_class = None;
         }
     }
-    out
+    (fields_out, supers_out)
 }
 
 fn register_module_paths(rel_path: &str, source_index: &mut SourceIndex) {
@@ -403,7 +446,7 @@ fn extract_oop_file_facts(
 
     let mut explicit_classes_set = BTreeSet::new();
     let mut explicit_classes = Vec::new();
-    let explicit_class_fields = extract_explicit_doc_class_fields(content);
+    let (explicit_class_fields, explicit_class_supers) = extract_explicit_doc_class_fields(content);
     let mut declared_map: BTreeMap<String, SynthesizedClass> = BTreeMap::new();
     let mut detected_factories_set = BTreeSet::new();
     let mut module_to_class: BTreeMap<String, String> = BTreeMap::new();
@@ -658,6 +701,7 @@ fn extract_oop_file_facts(
     CachedOopFileFacts {
         rel_path: source_file.to_string(),
         explicit_classes,
+        explicit_class_supers,
         explicit_class_fields,
         declared_classes: declared_map.into_values().collect(),
         detected_factories: detected_factories_set.into_iter().collect(),

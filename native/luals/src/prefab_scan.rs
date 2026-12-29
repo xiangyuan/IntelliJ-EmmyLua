@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 
 use crate::oop_synth::write_if_changed;
 use crate::project_detect::{is_ignored_dir, relative_posix_path};
-use crate::source_index::{PrefabClassLink, SourceIndex, SourceLocation};
+use crate::source_index::{PrefabClassLink, PrefabOutletPreview, SourceIndex, SourceLocation};
 use crate::unity_scan::is_valid_ident;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1043,6 +1043,15 @@ fn record_class_prefab_link(
     prefab_name: &str,
 ) {
     let sample_outlets: Vec<String> = binding.fields.keys().take(8).cloned().collect();
+    let outlets: Vec<PrefabOutletPreview> = binding
+        .fields
+        .values()
+        .take(32)
+        .map(|f| PrefabOutletPreview {
+            name: f.name.clone(),
+            component_type: f.raw_component_type.clone(),
+        })
+        .collect();
     source_index.register_class_prefab(
         &binding.class_name,
         PrefabClassLink {
@@ -1050,7 +1059,9 @@ fn record_class_prefab_link(
             line: binding.binding_loc.line,
             prefab_name: prefab_name.to_string(),
             outlet_count: binding.fields.len(),
+            controller_type: binding.controller_type.clone(),
             sample_outlets,
+            outlets,
         },
     );
 }
